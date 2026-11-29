@@ -563,7 +563,10 @@ as `job.sh` and writes the same output layout, so a client can send one job to e
 - **Each line runs pinned** (`taskset -c <cpus>`), with `CARGO_BUILD_JOBS` and the test threads
   set to the share, and the share exported for the line's own use.
 - **Differences from a VM job:** the job reads the worktree in place, so the worktree must not
-  change until it ends; the build directory must be seeded first; tool paths print relative to
+  change until it ends; the build directory must be seeded first (a worktree that never was, with
+  neither `build/STACK` nor `build/cargo`, is refused with exit 2 before it queues; until then
+  such a job waited for cores and then failed every line, TOOLS-local-job-refuse-unseeded,
+  2026-11-28; test: test-local-job.sh case F); tool paths print relative to
   the worktree; and tools the VM image has (valgrind, perf) may be missing. Never compare an
   instruction count taken locally with one taken on a VM.
 - **Missing tools refuse the lines that need them:** at its start the client looks up each tool
