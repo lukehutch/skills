@@ -1,15 +1,18 @@
 ---
 name: cross-review
-description: Run rounds of review with independent agents from several vendors (Codex, Gemini via agy, Claude), verify every claim they make, and change the work under review until all of them pass it and the set of open issues stops changing. The work can be a document (a scientific paper, a specification), code (a change, a module, a fix), or an open problem (a proof, a hard algorithm, a performance target). Use when the user asks to cross-review, to have outside models check or attack a result, to get several models to solve a hard problem and compare their answers, or to iterate rounds until the agents converge.
+description: Run rounds of review with independent agents across available vendors (Codex, Gemini via agy, Claude, or other installed harnesses — preferring multi-vendor, and supporting single-vendor independent-instance mode when only one vendor is available), verify every claim they make, and change the work under review until all of them pass it and the set of open issues stops changing. The work can be a document (a scientific paper, a specification), code (a change, a module, a fix), or an open problem (a proof, a hard algorithm, a performance target). Use when the user asks to cross-review, to have outside models check or attack a result, to get several models to solve a hard problem and compare their answers, or to iterate rounds until the agents converge.
 ---
 
 # Cross-review
 
-Three or more agents from different vendors review the same work in parallel, each
-round. Each also reviews the other agents' previous reports. You, the orchestrator,
-verify every claim, decide every issue, make the changes, keep the record, and write
-the next brief. The goal is work that every reviewer passes, reached by rounds in
-which the open issues only ever decrease.
+Independent agents review the same work in parallel, each round — preferably
+three or more agents from different vendors when available, or one or more
+isolated, fresh, non-editing reviewer instances in **single-vendor
+independent-instance mode** when only one vendor is installed or chosen. Each
+also reviews the other agents' previous reports. You, the orchestrator, verify
+every claim, decide every issue, make the changes, keep the record, and write
+the next brief. The goal is work that every reviewer passes, reached by rounds
+in which the open issues only ever decrease.
 
 The method is the same whatever is under review. This skill calls it **the work**,
 and gives two examples of how each rule applies:
@@ -155,19 +158,61 @@ settled decisions), saving your own scripts, logs, and complete report
 `$SP/rN/orchestrator/RN_ORCHESTRATOR.md`. Only after your own report is written
 on disk may you read the external reviewers' reports.
 
-**Models.** If the user names a model or a reasoning effort for a provider, use it.
-Otherwise use each provider's most capable current model at **medium** effort.
-Look the model up before each round, since names go out of date:
+**Reviewer discovery and selection (before the first round).** Unless the user
+already named the exact harnesses, models, and effort levels to use, probe the
+local environment first and let the user choose:
 
-- Codex: `~/.codex/models_cache.json`; the model with `priority: 1` is the flagship.
-- Gemini: `agy models`; take the most capable tier, not the newest name: a smaller,
-  faster tier with a higher version number is not a stronger model.
-- Claude: `claude --help` lists the aliases; take the most capable current model.
+1. **Check available harnesses:** probe `PATH` (`command -v`) for `codex`,
+   `agy`, `claude`, and any other installed coding/review agent CLIs on the
+   machine (for example `opencode`, `gemini`, `aider`, `llm`). Record which
+   harnesses are installed and usable.
+2. **Probe available models and effort levels for each detected harness:**
+   - **Codex (`codex`):** read `~/.codex/models_cache.json` to list available
+     model `slug`s (ordered by `priority`, where `priority: 1` is the flagship)
+     and each model's `supported_reasoning_levels` (e.g., `low`, `medium`,
+     `high`, `xhigh`, `max`, `ultra`); fall back to `codex exec --help` if the
+     cache is absent.
+   - **Gemini (`agy`):** run `agy models` to list available model IDs and
+     display names, and check `agy --help` for `--effort` levels (e.g., `low`,
+     `medium`, `high`, `xhigh`, `max`). Note that some `agy` model IDs already
+     encode an effort tier in their name — do not pass a conflicting `--effort`
+     flag alongside a model ID that bakes in effort.
+   - **Claude (`claude`):** run `claude --help` (and inspect installed model
+     aliases/names) to list available `--model` choices (e.g., `opus`, `sonnet`,
+     `haiku`, or newer provider aliases) and supported `--effort` levels.
+   - **Other harnesses:** run `<cli> --help` and any model-listing subcommand
+     (such as `<cli> models` or `<cli> --list-models`) to discover available
+     models and reasoning/effort flags.
+3. **Show options to the user and ask them to pick:** display a concise summary
+   of each detected harness, its available models, and the supported effort
+   levels per model, alongside a recommended default (multi-vendor across all
+   available providers at **medium** effort, or single-vendor
+   independent-instance mode if only one harness is available), and ask the user
+   which models and effort levels to use for the review.
 
-Raise the effort only when the user asks, or when the user's own rules call for it
-(for example, after several rounds that left a problem unsolved). Record the models
-and efforts in the history. If you fall back to a weaker model or a lower effort,
-say so there.
+**Multi-vendor vs. single-vendor independent-instance mode.**
+- **Multi-vendor mode (preferred default):** when two or more vendors are
+  available, run independent agents across different model families so their
+  blind spots do not overlap.
+- **Single-vendor independent-instance mode:** when only one vendor/account is
+  available (or chosen by the user), launch one or more fresh, isolated,
+  non-editing reviewer processes from that vendor in separate scratch
+  directories (`$SP/rN/reviewer_1/`, optionally `$SP/rN/reviewer_2/` using a
+  distinct model or effort tier from that vendor when available) in addition to
+  the orchestrator's own blind parallel run (`$SP/rN/orchestrator/`). Every
+  isolation, history, verification, and patch-audit rule in this skill still
+  applies verbatim; record in `HISTORY.md` and the final report that the review
+  ran in single-vendor independent-instance mode.
+
+**Models and effort defaults.** Always honor the models and effort levels the
+user chooses. If the user asks for defaults without specifying models, use each
+selected provider's most capable current model at **medium** effort (re-checking
+current model names before each round since names go out of date; take the most
+capable tier, not merely the highest version number of a smaller/faster tier).
+Raise the effort only when the user asks, or when the user's own rules call for
+it (for example, after several rounds that left a problem unsolved). Record the
+models and efforts in the history. If you fall back to a weaker model or a lower
+effort, say so there.
 
 Give every run 5 hours: long reviews take from 30 minutes to several hours. A
 timeout is reported as a timeout, never as a completed run.
@@ -626,14 +671,16 @@ limit on a given benchmark set, without breaking any test.
 
 ## 10. Converge and stop
 
-**Converged** when every agent across all vendors agrees on `VERDICT: READY`,
-nothing is open or disputed, and either:
+**Converged** when every selected reviewer agrees on `VERDICT: READY` (across
+all selected vendors in multi-vendor mode, or across all independent reviewer
+instance(s) and the orchestrator's independent verification in single-vendor
+independent-instance mode), nothing is open or disputed, and either:
 - two consecutive no-change rounds produce no new confirmed issue, **or**
 - after landing a finite closure set (section 10a), a strictly scoped
   confirmatory signoff round on the final commit produces zero new confirmed
-  blocking issues and unanimous `VERDICT: READY` across all vendors (do not run
-  a second redundant no-op round on the exact same unchanged commit solely to
-  re-sample it).
+  blocking issues and unanimous `VERDICT: READY` across all selected reviewers
+  (do not run a second redundant no-op round on the exact same unchanged commit
+  solely to re-sample it).
 
 Referred issues are the author's decisions: they do not hold up convergence, and
 they go into the final report. For an open problem, converged means a verified
@@ -645,10 +692,14 @@ reached, when the final-convergence protocol (section 10a) still leaves open
 issues flat over three rounds, or when you accepted a reversal. The last two
 mean the review is moving the work around rather than toward a stable version.
 
-One model's acceptance is never a reason to stop, however often it repeats: asking
-the same model again gives a new sample, not a confirmation. Only verified verdicts,
-agreed across agents from different vendors, count. A disagreement that survives
-verification is recorded with both sides and the deciding check, never averaged.
+One unverified sample is never a reason to stop, however often it repeats:
+asking the same model again without independent verification gives a new sample,
+not a confirmation. Only verified verdicts count — agreed across agents from
+different vendors in multi-vendor mode (preferred), or agreed across fresh
+independent reviewer instance(s) and the orchestrator's independent checks in
+single-vendor mode (explicitly noted as single-vendor in the history and final
+report). A disagreement that survives verification is recorded with both sides
+and the deciding check, never averaged.
 
 When several pieces of work are reviewed in parallel, each has its own history,
 briefs and convergence count. **Close each target immediately once it converges**
