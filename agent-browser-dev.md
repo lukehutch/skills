@@ -359,7 +359,7 @@ Complex multi-crate audits or feature builds routinely run for **5–15+ minutes
 
 1. **One-time install with `tab keep live` on every Gemini tab (`u0`..`uN`), ending parked on `u0`:** `tab keep live` disables background timer throttling and enables background DOM/focus emulation (`Emulation.setFocusEmulationEnabled`). After installing the worker script once across `u1..uN` and finally `u0`, **never call `agent-browser tab <id>` again** — all subsequent reads, clicks, downloads, and prompt submissions go solely through `agent-browser eval` on `u0` over same-origin **`new BroadcastChannel("zed-gemini-pool-bus")`** (which natively connects all `/u/0/`..`/u/N/` tabs because they share `https://gemini.google.com`).
 2. **Autonomous in-page `MutationObserver` + RPC responder in every tab (`u0`..`uN`):**
-   - Watches `document.body` (`childList: true, subtree: true, attributes: true`), auto-clicks visible safe sandbox `Allow`/`Continue` buttons and `No` on `"Cancel response generation?"` dialogs directly in-page.
+   - Watches `document.body` (`childList: true, subtree: true, attributes: true`), auto-clicks visible safe sandbox `Allow`/`Continue` buttons, clicks `No` on `"Cancel response generation?"` dialogs, and auto-dismisses Gemini's periodic `"Try a short break"` digital-wellbeing modal (`mat-dialog-container[role="dialog"]` → `.digital-wellbeing-nudge-actions button.dismiss-button` `"Got it"`) directly in-page.
    - Tracks a `seenZips` set seeded at install time; whenever a **new** downloadable `.zip` button or `<a href="...filename=....zip">` appears, **auto-clicks it in-page** to initiate download into `~/Downloads` and streams a `download_ready` event to the hub.
    - Debounces `Stop response` disappearance by **4 seconds** before streaming a `complete` event (avoiding false wakeups during UI re-renders around `Allow` prompts).
    - Listens on `BroadcastChannel` for hub commands (`{ type: "cmd", reqId, to, action, payload }`) and executes them **silently in the background tab** without activating the tab:
@@ -454,6 +454,7 @@ agent-browser --session "$S" console
 | `Stop response` gone + `check_circle Complete` + `link "Download <name>"` | Task finished with downloadable artifact | Proceed to Section 8 (Download) |
 | `Stop response` gone + `Complete` **without** the requested download button/link (or omitting a requested step) | Task stopped early or omitted packaging/verification | Send a targeted follow-up prompt in the **same** tab (do NOT reset the workspace) explicitly instructing it to finish the omitted step (e.g., verify tests and package `<name>.zip` with a clickable download link) |
 | `Stop response` gone + `region "<Title>"` with `button "Export"` | Chat finished with Canvas artifact | Open `Export` → click `Download .md` |
+| `"Try a short break"` modal (`"You've been chatting with Gemini for a while. It can be helpful to take breaks when you're talking to an AI assistant that isn't human."`) + `button "Got it"` | Periodic digital-wellbeing nudge (`mat-dialog-container[role="dialog"].mdc-dialog--open`, `.digital-wellbeing-nudge-actions button.dismiss-button`) | Dismiss automatically anytime it pops up by clicking **Got it** (handled in-page by the `MutationObserver` and before prompt submission) |
 | Error banner / non-200 Gemini request / stuck >5 min with unchanged `read` tail | Failure or stall | Inspect `errors`, `console`, and `network requests` (Section 10) |
 | Very slow `agent-browser` response times / tab UI sluggishness on long sessions | Gemini web UI has a quadratic DOM/render scaling slowdown on long or high-text sessions | Refresh the tab (`agent-browser --session "$S" reload && agent-browser --session "$S" wait 3000`); all conversation and remote VM state is persisted in the cloud so reloading is safe and restores responsiveness |
 
@@ -487,9 +488,31 @@ agent-browser --session "$S" click @<DOWNLOAD_LINK_REF>
 agent-browser --session "$S" wait 5000
 ls -lt "$HOME/Downloads" | head -5
 
-# 4. Verify archive integrity immediately before unpacking
+# 4. Verify archive integrity, unpack into /tmp, and delete the zip from ~/Downloads immediately
 unzip -t "$HOME/Downloads/<name>.zip"
-unzip -l "$HOME/Downloads/<name>.zip"
+SCRATCH="$(mktemp -d /tmp/gemini-patch-XXXXXX)"
+unzip -q "$HOME/Downloads/<name>.zip" -d "$SCRATCH"
+rm -f "$HOME/Downloads/<name>.zip"
+```
+
+### Auto-Dismissing Periodic `"Try a short break"` Modals
+
+During long sessions, Gemini periodically overlays a Material digital-wellbeing dialog (`mat-dialog-container[role="dialog"].mdc-dialog--open` inside `.cdk-overlay-pane.mat-mdc-dialog-panel`) with text `"Try a short break / You've been chatting with Gemini for a while. It can be helpful to take breaks when you're talking to an AI assistant that isn't human."` and a single primary button (`button.dismiss-button` inside `.digital-wellbeing-nudge-actions`, label `"Got it"`). Dismiss it automatically inside your `MutationObserver` (and before sending any follow-up prompt):
+
+```javascript
+function dismissBreakModal() {
+  for (const dlg of document.querySelectorAll('mat-dialog-container[role="dialog"], .cdk-overlay-pane')) {
+    const txt = dlg.innerText || '';
+    if (!/Try a short break|talking to an AI assistant that isn.t human|chatting with Gemini for a while/i.test(txt)) continue;
+    const btn = dlg.querySelector('.digital-wellbeing-nudge-actions button, button.dismiss-button')
+      || [...dlg.querySelectorAll('button')].find(b => !b.disabled && /^Got it$/i.test((b.innerText || '').trim()));
+    if (btn && !btn.disabled) {
+      const r = btn.getBoundingClientRect();
+      if (r.width > 0 || r.height > 0) { btn.click(); return true; }
+    }
+  }
+  return false;
+}
 ```
 
 ---
@@ -500,10 +523,11 @@ unzip -l "$HOME/Downloads/<name>.zip"
 
 Follow this integration checklist for every downloaded `.zip`:
 
-1. **Extract into a scratch directory** (never directly into your repo):
+1. **Extract into a scratch directory and delete the archive from `~/Downloads` immediately** (so downloaded `.zip` files never pile up in `~/Downloads`, and never extract directly into your repo):
    ```bash
    SCRATCH="$(mktemp -d /tmp/gemini-patch-XXXXXX)"
    unzip "$HOME/Downloads/<name>.zip" -d "$SCRATCH"
+   rm -f "$HOME/Downloads/<name>.zip"
    ```
 2. **Read `AUDIT_REPORT.md` / `IMPLEMENTATION_REPORT.md` and inspect every hunk of `<name>.patch`** against actual local source files and design docs. Reject false positives, speculative refactors, or fixes that violate project invariants.
 3. **Test application in an isolated worktree or branch:**
@@ -579,5 +603,6 @@ When all work is complete:
 | Wrong Google account opened at `/u/1/app` | Multi-login index order differs or index out of range fell back to `/u/0/` | Verify `link "Google Account: ..."` in `snapshot -i` for every tab before sending prompts |
 | Streaming updates lag or stall in background tabs | Chrome background tab throttling | Run `tab keep live` while active, then `tab keep throttled` before `close` |
 | `"Cancel response generation?"` modal (`No` / `Yes, cancel`) | Clicking the square `Stop response` button while Gemini is still generating (the upward send arrow becomes a square stop icon during generation) | **Always click `No`** and wait for generation to finish — you cannot send a new prompt until the current response completes and the send arrow reappears |
+| `"Try a short break"` digital-wellbeing modal (`Got it`) | Periodic Gemini nudge overlay (`mat-dialog-container[role="dialog"].mdc-dialog--open` with `.digital-wellbeing-nudge-actions button.dismiss-button`) | Dismiss automatically anytime it appears by clicking `.digital-wellbeing-nudge-actions button, button.dismiss-button` (`"Got it"`) inside the `MutationObserver` (and before submitting a follow-up prompt) |
 | Tab reaches `Complete` without a download button or misses a requested step | Gemini stopped early after toolchain setup or finished editing without packaging the `.zip` artifact | Wait until `Stop response` is gone, then send a direct follow-up prompt in the same tab telling it to complete the exact omitted step (without resetting the workspace) and output the clickable `.zip` download link |
 | Very long `agent-browser` response times / sluggish or unresponsive tab | Gemini web UI quadratic scaling bug in long or text-heavy sessions | Refresh the tab (`agent-browser --session <S> reload` or `location.reload()`); session history and remote VM state are saved in the cloud, so reloading restores speed without losing progress (and start a fresh `/u/<N>/app` chat once a tab accumulates too many turns) |
