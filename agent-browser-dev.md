@@ -351,47 +351,64 @@ Autonomous **Task** mode pauses whenever it needs consent for starting computer 
 
 Complex multi-crate audits or feature builds routinely run for **5–15+ minutes**. Prefer an **event-driven `MutationObserver` DOM watcher** when using per-tab sessions (Pattern A); otherwise poll every **60 seconds** via an event/timer scheduler (never tight-loop or block in shell `sleep`).
 
-### Option 1 (Preferred for Pattern A — Zero Polling): `MutationObserver` Promise via `agent-browser eval`
+### Option 1 (Preferred — Zero Polling): `MutationObserver` + `BroadcastChannel` Hub via `agent-browser eval`
 
-`agent-browser eval` natively awaits top-level JavaScript `Promise`s (CDP `Runtime.evaluate` with `awaitPromise: true`), and `AGENT_BROWSER_DEFAULT_TIMEOUT` (or `--default-timeout <ms>`) raises the action timeout above the 25s default. Because Pattern A gives each tab its own independent `--session` daemon, you can launch one background `agent-browser --session gemini-uN eval --stdin` command per tab and let your agent runtime wake you **reactively** the millisecond an approval prompt, download artifact, cancel dialog, or completion state appears in the DOM — with **zero JS/shell polling loops** and **zero extra CDP connections**:
+`agent-browser eval` natively awaits top-level JavaScript `Promise`s (CDP `Runtime.evaluate` with `awaitPromise: true`), **subject to an internal 30-second per-command CDP timeout** (`✗ CDP command timed out: Runtime.evaluate`, even when `AGENT_BROWSER_DEFAULT_TIMEOUT` is raised). To monitor **all N Gemini tabs concurrently with zero polling, zero lost events, and zero extra Chrome remote-debugging prompts**, combine three pieces:
+
+1. **In-page `MutationObserver` on every Gemini tab (`u0`..`uN`):** Watches `document.body` (`childList: true, subtree: true, attributes: true, attributeFilter: ["disabled", "aria-label"]`, 250 ms debounce), auto-clicks safe sandbox `Allow`/`Continue` prompts and `No` on `"Cancel response generation?"` dialogs directly in-page, and broadcasts actionable events (`download_ready`, `complete_no_download`) over **`new BroadcastChannel("zed-gemini-pool-bus")`** — which connects all `/u/0/`..`/u/N/` tabs natively because they share the exact same origin (`https://gemini.google.com`)!
+2. **Tiny persistent hub tab (`https://gemini.google.com/robots.txt`, `tab keep live`):** Holds a persistent `BroadcastChannel` receiver queue (`window.__zedHubPopOrWait(ms)`) so events arriving between `eval` calls are buffered with **zero loss** and popped in 0 ms.
+3. **20-second CDP-safe renewal loop (background task):** Repeatedly awaits `window.__zedHubPopOrWait(20000)` (safely below the 30 s CDP cap) with **zero DOM polling** — exiting and waking your agent runtime in `< 20 ms` the instant **any** tab emits an actionable event:
 
 ```bash
-# Run as a background task per Pattern A pinned session (exits immediately on DOM state change)
-AGENT_BROWSER_DEFAULT_TIMEOUT=600000 agent-browser --session gemini-u0 eval --stdin <<'EOF'
-new Promise((resolve) => {
-  const prevDls = document.querySelectorAll('a[href*="contribution.usercontent.google.com"], button[aria-label*="Download"]').length;
-  const classify = () => {
-    const body = document.body.innerText || "";
-    const tail = body.slice(-1200);
-    if (/Cancel response generation/i.test(body)) return { event: "cancel_dialog" };
-    const needAllow = /Waiting for your input|flagged as potentially unsafe|Hand off tasks to Gemini|Are you sure you want to proceed|Allow Gemini to/i.test(tail);
-    const liveAllow = needAllow && [...document.querySelectorAll("button")].some(
-      (b) => b.offsetParent && !b.disabled && /^(Allow|Continue|Proceed|Approve|Confirm)$/i.test((b.innerText || b.getAttribute("aria-label") || "").trim())
-    );
-    if (liveAllow) return { event: "approval_needed", tail: tail.slice(-300) };
-    const stop = !![...document.querySelectorAll("button")].find(
-      (b) => b.offsetParent && /stop response/i.test(b.getAttribute("aria-label") || "")
-    );
-    const curDls = document.querySelectorAll('a[href*="contribution.usercontent.google.com"], button[aria-label*="Download"]').length;
-    if (!stop && curDls > prevDls) return { event: "download_ready", count: curDls };
-    if (!stop && /\bComplete\b/.test(tail.slice(-300))) return { event: "complete_no_download", tail: tail.slice(-300) };
-    return null;
+# 1. Open lightweight same-origin hub tab once (same origin: https://gemini.google.com)
+agent-browser --session gemini-pool tab new --label watcher-hub "https://gemini.google.com/robots.txt"
+agent-browser --session gemini-pool tab keep live
+
+# 2. Install persistent BroadcastChannel queue on watcher-hub
+agent-browser --session gemini-pool eval --stdin <<'EOF'
+(() => {
+  if (window.__zedHubCleanup) try { window.__zedHubCleanup(); } catch (_) {}
+  const bc = new BroadcastChannel("zed-gemini-pool-bus");
+  const queue = [], bgLog = [];
+  let waiter = null;
+  bc.onmessage = (e) => {
+    const msg = e.data || {};
+    if (msg.actionable) {
+      if (waiter) { const w = waiter; waiter = null; w(msg); } else queue.push(msg);
+    } else { bgLog.push(msg); if (bgLog.length > 100) bgLog.shift(); }
   };
-  let timer = null, safety = null;
-  const finish = (res) => { obs.disconnect(); clearTimeout(timer); clearTimeout(safety); resolve(res); };
-  const check = () => { const hit = classify(); if (hit) finish(hit); };
-  const obs = new MutationObserver(() => { clearTimeout(timer); timer = setTimeout(check, 250); });
-  obs.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled", "aria-label"] });
-  safety = setTimeout(() => finish({ event: "timeout" }), 540000);
-  check(); // race-free initial check in case the event fired before attaching
-})
+  window.__zedHubPopOrWait = (ms) => new Promise((resolve) => {
+    if (queue.length > 0) return resolve(JSON.stringify({ trigger: queue.shift(), bgLog: bgLog.splice(0) }));
+    const t = setTimeout(() => { waiter = null; resolve(JSON.stringify({ event: "renew", bgLog: bgLog.splice(0) })); }, ms);
+    waiter = (msg) => { clearTimeout(t); resolve(JSON.stringify({ trigger: msg, bgLog: bgLog.splice(0) })); };
+  });
+  window.__zedHubCleanup = () => { bc.close(); waiter = null; };
+  return "HUB_QUEUE_INSTALLED";
+})()
 EOF
+
+# 3. Install in-page MutationObserver + BroadcastChannel publisher in each Gemini tab (with `tab keep live`)
+#    (emits `download_ready`, `complete_no_download`, `auto_approved`, `dismissed_cancel` onto "zed-gemini-pool-bus")
+
+# 4. Run background watcher loop on watcher-hub (exits immediately on any actionable event; never hits 30s CDP cap)
+python3 - <<'PY'
+import subprocess, json, sys
+while True:
+    raw = subprocess.check_output(
+        ["agent-browser", "--session", "gemini-pool", "eval", "window.__zedHubPopOrWait(20000)"],
+        text=True, timeout=35
+    ).strip()
+    data = json.loads(json.loads(raw)) if raw.startswith('"') else json.loads(raw)
+    if "trigger" in data:
+        print(json.dumps(data), flush=True)
+        sys.exit(0)
+PY
 ```
 
-**Trade-offs & multi-tab note:**
-- **Pattern A (one `--session` per tab):** Works concurrently across all N tabs in pure `agent-browser` — each tab's watcher resolves independently as a background task.
-- **Pattern B (one shared `--session` across N tabs):** A single `agent-browser` session daemon serializes commands on one active tab cursor, so an `eval` Promise blocks that session on one tab at a time. To watch all N tabs concurrently without N Chrome approval prompts, either use **60-second polling** (Option 2 below) or attach a lightweight single-socket CDP multiplexer (Python `websockets` / Node `WebSocket` connected to `DevToolsActivePort` using `Target.attachToTarget(flatten: true)` + `Runtime.addBinding("__geminiNotify")` + the same `MutationObserver` pushing `Runtime.bindingCalled` events from every tab over one socket).
-- **Tab reload caveat:** If a tab navigates or reloads (e.g., to clear Gemini's UI slowdown), the in-page `MutationObserver` is destroyed and the `eval` promise rejects; catch non-zero exit codes and re-attach the watcher.
+**Trade-offs & important notes:**
+- **Zero polling, works for both Pattern A and Pattern B:** Neither the hub nor any tab polls the DOM; all detection is pushed directly by Chrome's native W3C `MutationObserver` over `BroadcastChannel`.
+- **Single-session command serialization (Pattern B):** While the background loop is awaiting `window.__zedHubPopOrWait(20000)`, `gemini-pool` is busy on `watcher-hub`. When an actionable event wakes you up, the loop exits and frees `gemini-pool` to download artifacts / send follow-ups, after which you re-arm the loop. (To interact with a tab manually before an event fires, stop the watcher task first, run your commands, then re-arm.)
+- **Tab reload caveat:** Reloading a Gemini tab (e.g. to clear Gemini's UI slowdown) destroys that tab's in-page `MutationObserver`; re-inject the observer snippet on that tab right after reloading. (Keeping the hub on `/robots.txt` ensures the hub itself never slows down or reloads.)
 
 ### Option 2 (Pattern B / Multi-Tab Fallback): 60-Second Polling
 
