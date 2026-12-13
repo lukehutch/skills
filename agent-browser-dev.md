@@ -329,7 +329,8 @@ Autonomous **Task** mode pauses whenever it needs consent for starting computer 
   - `"Run Command"` prompts inside the sandbox that download, install, build, or run toolchains, packages, or scripts directly needed to execute the agent's prompt (e.g., `git clone`, `rustup`, `cargo`, `apt-get`, `npm`, test/benchmark runners).
 - **Inspect before clicking:** Always read the exact command text (clicking `Expand text` if truncated) before clicking **Allow**. Still pause and ask the user if a prompt requests something outside the delegated task scope (e.g., signing into third-party accounts, entering user credentials/secrets, accessing unrelated personal Google Drive/Gmail data, or modifying non-sandbox external state).
 - **Live vs. historical prompts:** Previously answered prompts remain in the DOM with `[disabled]` on their buttons. Distinguish a **live pending prompt** from a historical one by checking:
-  - an **enabled** (not `[disabled]`) `button "Allow"` or `button "Continue"` in `snapshot -i` (and `Waiting for your input` / `Needs input` in `read`).
+  - for the first-time modal: `heading "Hand off tasks to Gemini"` with an **enabled** `button "Continue"` in `snapshot -i` (note this modal appears before the task starts, without `Waiting for your input` in `read`), or
+  - for mid-run network/shell prompts: an **enabled** (not `[disabled]`) `button "Allow"` in `snapshot -i` (and `Waiting for your input` / `Needs input` in `read`).
 
 ---
 
@@ -351,7 +352,8 @@ agent-browser --session "$S" console
 | Signal in `read` / `snapshot -i` | Meaning | Next Action |
 |---|---|---|
 | `button "Stop response"` present | Task is actively running | Keep waiting; check again in 30–60s |
-| `Waiting for your input` / `Needs input` + enabled `button "Allow"` / `button "Continue"` | Paused for sandbox approval | Inspect prompt/command; click **Allow** / **Continue** if strictly within delegated prompt scope (computer use, sandbox network, repo/toolchain install), else pause and ask user |
+| `heading "Hand off tasks to Gemini"` + enabled `button "Continue"` | First-time Task mode opt-in modal | Click **Continue** immediately (covered by delegated chain-of-command authority) |
+| `Waiting for your input` / `Needs input` + enabled `button "Allow"` | Paused for sandbox network or `Run Command` approval | Inspect prompt/command; click **Allow** if strictly within delegated prompt scope (sandbox network, repo/toolchain install/build/test), else pause and ask user |
 | `Stop response` gone + `check_circle Complete` + `link "Download <name>"` | Task finished with downloadable artifact | Proceed to Section 8 (Download) |
 | `Stop response` gone + `region "<Title>"` with `button "Export"` | Chat finished with Canvas artifact | Open `Export` → click `Download .md` |
 | Error banner / non-200 Gemini request / stuck >5 min with unchanged `read` tail | Failure or stall | Inspect `errors`, `console`, and `network requests` (Section 10) |
