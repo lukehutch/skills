@@ -355,28 +355,38 @@ Complex multi-crate audits or feature builds routinely run for **5–15+ minutes
 
 `agent-browser eval` natively awaits top-level JavaScript `Promise`s (CDP `Runtime.evaluate` with `awaitPromise: true`), **subject to an internal 30-second per-command CDP timeout** (`✗ CDP command timed out: Runtime.evaluate`, even when `AGENT_BROWSER_DEFAULT_TIMEOUT` is raised). To monitor **all N Gemini tabs concurrently with zero polling, zero lost events, and zero extra Chrome remote-debugging prompts**, combine three pieces:
 
-1. **In-page `MutationObserver` on every Gemini tab (`u0`..`uN`):** Watches `document.body` (`childList: true, subtree: true, attributes: true, attributeFilter: ["disabled", "aria-label"]`, 250 ms debounce), auto-clicks safe sandbox `Allow`/`Continue` prompts and `No` on `"Cancel response generation?"` dialogs directly in-page, and broadcasts actionable events (`download_ready`, `complete_no_download`) over **`new BroadcastChannel("zed-gemini-pool-bus")`** — which connects all `/u/0/`..`/u/N/` tabs natively because they share the exact same origin (`https://gemini.google.com`)!
-2. **Tiny persistent hub tab (`https://gemini.google.com/robots.txt`, `tab keep live`):** Holds a persistent `BroadcastChannel` receiver queue (`window.__zedHubPopOrWait(ms)`) so events arriving between `eval` calls are buffered with **zero loss** and popped in 0 ms.
+1. **In-page `MutationObserver` on every Gemini tab (`u0`..`uN`):** Watches `document.body` (`childList: true, subtree: true, attributes: true`), auto-clicks safe sandbox `Allow`/`Continue` prompts and `No` on `"Cancel response generation?"` dialogs directly in-page, debounces `Stop response` disappearance by **4 seconds** (to avoid false wakeups during brief UI re-renders around `Allow` approvals), and broadcasts actionable events (`download_ready`, `complete_no_download`) over **`new BroadcastChannel("zed-gemini-pool-bus")`** — which connects all `/u/0/`..`/u/N/` tabs natively because they share the exact same origin (`https://gemini.google.com`)!
+2. **Persistent same-origin `BroadcastChannel` hub (`window.__zedHubPopOrWait(ms)`):** Buffers events arriving between `eval` calls with **zero loss** and pops them in 0 ms. Because `BroadcastChannel` only delivers messages between tabs on the **exact same origin** (`https://gemini.google.com`), host the hub in one of two ways:
+   - **Option 1A (Cleanest — Zero Extra Tabs): Co-host the hub inside `u0`.** Attach the `BroadcastChannel` receiver queue directly on `u0`'s `window` (and have `u0`'s local observer also call `window.__zedHubDeliver(msg)` directly, since `BroadcastChannel` does not echo a tab's own messages back to itself). This leaves zero unfamiliar tabs in the user's browser. (If `u0` later reloads to clear Gemini's quadratic UI slowdown, simply re-inject both observer and hub.)
+   - **Option 1B (Dedicated Lightweight Tab): `https://gemini.google.com/robots.txt`.** Because `/robots.txt` is a tiny static text response on the exact same `https://gemini.google.com` origin, it never triggers Gemini's quadratic chat-UI slowdown and never needs reloading. **MANDATORY transparency rule if using Option 1B:** Immediately rewrite `document.title` and `document.body` to a clear human-readable banner (e.g. `"Gemini Pool Event Hub — Do Not Close"`) **AND explicitly tell the user in chat why you opened the `robots.txt` tab and ask them not to close it.**
+   - **Recovery note:** Closing a dedicated hub tab does **not** kill the `MutationObserver`s running inside `u0`–`uN` (they stay live in-page); it only stops the receiver queue, which you can re-attach anytime on `u0` (Option 1A) or a fresh same-origin hub tab (Option 1B).
 3. **20-second CDP-safe renewal loop (background task):** Repeatedly awaits `window.__zedHubPopOrWait(20000)` (safely below the 30 s CDP cap) with **zero DOM polling** — exiting and waking your agent runtime in `< 20 ms` the instant **any** tab emits an actionable event:
 
 ```bash
-# 1. Open lightweight same-origin hub tab once (same origin: https://gemini.google.com)
+# Option 1B (if using a dedicated robots.txt hub tab instead of co-hosting on u0):
+# IMPORTANT: Always tell the user in chat why this tab was opened and ask them not to close it!
 agent-browser --session gemini-pool tab new --label watcher-hub "https://gemini.google.com/robots.txt"
 agent-browser --session gemini-pool tab keep live
+agent-browser --session gemini-pool eval '(() => {
+  document.title = "Gemini Pool Event Hub — Do Not Close";
+  document.body.innerText = "Same-origin BroadcastChannel event hub for automated Gemini tabs (u0..u8).\nPlease keep this tab open while background tasks are running.";
+  return "BANNER_SET";
+})()'
 
-# 2. Install persistent BroadcastChannel queue on watcher-hub
+# Install persistent BroadcastChannel queue on watcher-hub (or directly on u0 for Option 1A)
 agent-browser --session gemini-pool eval --stdin <<'EOF'
 (() => {
   if (window.__zedHubCleanup) try { window.__zedHubCleanup(); } catch (_) {}
   const bc = new BroadcastChannel("zed-gemini-pool-bus");
   const queue = [], bgLog = [];
   let waiter = null;
-  bc.onmessage = (e) => {
-    const msg = e.data || {};
-    if (msg.actionable) {
+  window.__zedHubDeliver = (msg) => {
+    msg = msg || {};
+    if (msg.actionable || msg.trigger) {
       if (waiter) { const w = waiter; waiter = null; w(msg); } else queue.push(msg);
     } else { bgLog.push(msg); if (bgLog.length > 100) bgLog.shift(); }
   };
+  bc.onmessage = (e) => window.__zedHubDeliver(e.data);
   window.__zedHubPopOrWait = (ms) => new Promise((resolve) => {
     if (queue.length > 0) return resolve(JSON.stringify({ trigger: queue.shift(), bgLog: bgLog.splice(0) }));
     const t = setTimeout(() => { waiter = null; resolve(JSON.stringify({ event: "renew", bgLog: bgLog.splice(0) })); }, ms);
