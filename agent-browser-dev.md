@@ -352,7 +352,7 @@ agent-browser --session "$S" console
 
 | Signal in `read` / `snapshot -i` | Meaning | Next Action |
 |---|---|---|
-| `button "Stop response"` present | Task is actively running | Keep waiting; check again in 30–60s |
+| `button "Stop response"` (square stop icon replacing upward send arrow) present | Task is actively running — you **cannot** send a new prompt until it finishes | **NEVER click `Stop response` or cancel an active run.** Keep waiting and poll again in 30–60s; wait until the square stop icon returns to the upward send arrow. If a `"Cancel response generation?"` dialog (`No` / `Yes, cancel`) ever appears, **always click `No`**. |
 | `heading "Hand off tasks to Gemini"` + enabled `button "Continue"` | First-time Task mode opt-in modal | Click **Continue** immediately (covered by delegated chain-of-command authority) |
 | `Waiting for your input` / `Needs input` + enabled `button "Allow"` | Paused for sandbox network, `Run Command`, or `"flagged as potentially unsafe"` VM shell approval | Click **Allow** automatically without asking the user (safe inside the credential-free ephemeral VM sandbox); only pause for non-sandbox credential/account/personal-data requests |
 | `Stop response` gone + `check_circle Complete` + `link "Download <name>"` | Task finished with downloadable artifact | Proceed to Section 8 (Download) |
@@ -480,3 +480,4 @@ When all work is complete:
 | `Element '@eN' is covered by <::before>` on `Download` or `Send message` | Material Design ripple pseudo-element overlays the button's click point | Trigger the button via `eval` (`btn.click()`), or for follow-up submission use `focus @<textbox> && press Enter` |
 | Wrong Google account opened at `/u/1/app` | Multi-login index order differs or index out of range fell back to `/u/0/` | Verify `link "Google Account: ..."` in `snapshot -i` for every tab before sending prompts |
 | Streaming updates lag or stall in background tabs | Chrome background tab throttling | Run `tab keep live` while active, then `tab keep throttled` before `close` |
+| `"Cancel response generation?"` modal (`No` / `Yes, cancel`) | Clicking the square `Stop response` button while Gemini is still generating (the upward send arrow becomes a square stop icon during generation) | **Always click `No`** and wait for generation to finish — you cannot send a new prompt until the current response completes and the send arrow reappears |
