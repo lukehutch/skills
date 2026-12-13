@@ -1,0 +1,475 @@
+---
+name: agent-browser-dev
+description: Use `agent-browser` attached to a real running Chrome instance (via Chrome DevTools remote debugging) to drive Google Gemini web UI (Chat, Canvas, and autonomous Task mode) for finding and fixing bugs, auditing repositories, and developing new features — including multi-account / multi-tab concurrency using per-session `--pin-tab` isolation, labeled tabs, and stable CDP `targetId`s. Covers enabling Chrome remote debugging without restarting Chrome, avoiding Google Sign-In blocks and profile-cloning pitfalls, selecting model and thinking effort (e.g., Neon Medium / Carbon), attaching files, handling interactive consent/approval prompts safely, monitoring long-running tasks, downloading `.zip` and Canvas artifacts over CDP, independently verifying patches locally, and troubleshooting failures met in practice.
+---
+
+# Developing, Auditing, and Fixing Software via Gemini Web UI with `agent-browser`
+
+This skill documents how to drive Google Gemini (`gemini.google.com`) through `agent-browser` attached to an already-signed-in Chrome browser to offload repository audits, bug-hunting, patch generation, and feature development — including running **multiple concurrent sessions across multiple tabs and multiple Google/Gemini accounts** without cross-tab interference.
+
+Verified on 2026-12-13 with `agent-browser 0.45.0` and Google Chrome `158.0.8127.107` on Linux (X11).
+
+---
+
+## 1. Prerequisites & Enabling Chrome Remote Debugging
+
+### Install `agent-browser`
+
+```bash
+command -v agent-browser || npm install -g agent-browser
+agent-browser --version
+```
+
+`agent-browser` ships its own version-matched documentation: `agent-browser skills get core` and `agent-browser skills get core --ref references/session-management.md`.
+
+### Why You Must Attach to a Running Chrome (Never Launch a Fresh Profile or Clone `Default`)
+
+Do **not** use either of these approaches for Google/Gemini accounts:
+
+1. **Fresh profile + manual login (`--profile /tmp/new-profile --headed`)**: Google Sign-In detects automation flags and refuses login with:
+   > *"This browser or app may not be secure. Try using a different browser."*
+2. **Cloning the Default Chrome profile (`--profile Default`)**: `agent-browser --profile Default` recursively copies `~/.config/google-chrome/Default` into `/tmp/agent-browser-profile-<uuid>`. Real profiles are often several gigabytes (IndexedDB, Extensions, Local Storage), causing multi-minute hangs, 30-second daemon read timeouts (`os error 11`), and duplicate credential copies in `/tmp`.
+
+Instead, attach directly over Chrome DevTools Protocol (CDP) to your **existing, already-signed-in Chrome instance**.
+
+### Enable Remote Debugging in Your Running Chrome (No Restart Required, Chrome 144+)
+
+1. In your running Chrome, open a tab to:
+   ```text
+   chrome://inspect/#remote-debugging
+   ```
+2. Check **"Allow remote debugging for this browser instance"**.
+   - Chrome immediately creates `~/.config/google-chrome/DevToolsActivePort` listening on a dynamic localhost port.
+   - Verify from the shell (read-only):
+     ```bash
+     ls -la ~/.config/google-chrome/DevToolsActivePort
+     ```
+3. When `agent-browser --auto-connect` connects for the first time, Chrome pops up an interactive permission dialog on the desktop. Click **Allow** within 20 seconds (`--auto-connect` waits up to 20s for approval).
+
+### Alternative: Explicit Remote-Debugging Port (`--cdp`)
+
+If you prefer a dedicated Chrome instance (or need completely separate Chrome user-data directories on separate ports, e.g., for multiple non-multi-login Chrome profiles):
+
+```bash
+# Chrome 136+ requires a non-default --user-data-dir when using --remote-debugging-port
+google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.chrome-dev-acct0" &
+google-chrome --remote-debugging-port=9223 --user-data-dir="$HOME/.chrome-dev-acct1" &
+```
+
+Then connect with `--cdp 9222` / `--cdp 9223` instead of `--auto-connect`.
+
+> **Security note:** Localhost CDP grants full control of the attached browser to any local process on the machine. Uncheck **"Allow remote debugging for this browser instance"** at `chrome://inspect/#remote-debugging` (or close the dedicated Chrome instance) when you finish a batch of work.
+
+---
+
+## 2. Running Multiple Concurrent Sessions Across Multiple Tabs & Accounts
+
+When multiple tasks or multiple Gemini accounts run at once in one Chrome instance, **the #1 failure mode is tab collision**: without strict tab pinning, `agent-browser open` navigates whichever tab is currently active, and two concurrent agents overwrite each other's pages and invalidate each other's `@eN` refs.
+
+Always choose one of the three targeting patterns below so every command is directed to one unambiguous tab.
+
+### Pattern A (Recommended for Concurrent Agents / Parallel Accounts): One `--session` per Tab with `--pin-tab`
+
+Give every concurrent Gemini account or task its own named `--session` and pass `--pin-tab` (or `AGENT_BROWSER_PIN_TAB=1`) on the first command.
+
+Google multi-login exposes each signed-in account in the same Chrome profile at `/u/0/`, `/u/1/`, `/u/2/`, etc.:
+
+```bash
+# Spawn three isolated, tab-pinned sessions in the same running Chrome
+agent-browser --session gemini-u0 --auto-connect --pin-tab open "https://gemini.google.com/u/0/app"
+agent-browser --session gemini-u1 --auto-connect --pin-tab open "https://gemini.google.com/u/1/app"
+agent-browser --session gemini-u2 --auto-connect --pin-tab open "https://gemini.google.com/u/2/app"
+```
+
+**What `--pin-tab` guarantees (CDP-only):**
+
+- **Fresh tab on attach:** Attaching a new session with no prior binding opens a **new tab** instead of hijacking any tab you or another agent already have open.
+- **Sticky per-session binding:** Every subsequent command using `--session gemini-u1` is routed strictly to `gemini-u1`'s bound CDP `targetId` — regardless of which tab is visually focused in Chrome or what `gemini-u0` and `gemini-u2` are doing in parallel.
+- **Exclusive tab lock (`tab_locked`):** If another session tries to `tab <ref>` onto a tab pinned by `gemini-u1`, `agent-browser` refuses with `tab_locked` naming the owning session.
+- **No silent fallback (`tab_gone`):** If the pinned tab is closed, commands fail immediately with `code: "tab_gone"` (reporting `data.targetId` and `data.lastUrl`) instead of silently clicking inside another tab. Recover with:
+  ```bash
+  agent-browser --session gemini-u1 tab new "https://gemini.google.com/u/1/app"
+  ```
+- **Independent refs:** Each `--session` runs its own daemon process with its own `@eN` ref table, so parallel agents can run `snapshot -i`, `fill`, and `click` simultaneously without clobbering each other's refs.
+
+> **Chrome 144+ prompt note:** Each separate `--session` daemon opens its own CDP client connection to Chrome, so Chrome may show an **Allow** prompt once per new session when using `chrome://inspect/#remote-debugging`. Keep sessions open across follow-up turns in the same work batch rather than calling `close` after every turn.
+
+#### Always Verify Which Account Loaded in Each Tab
+
+Google's `/u/<N>/` numbering reflects sign-in order, not a fixed email address, and an out-of-range `/u/N/` silently falls back to `/u/0/`. Always verify the loaded account identity in each session before submitting work:
+
+```bash
+for S in gemini-u0 gemini-u1 gemini-u2; do
+  echo "=== $S ==="
+  agent-browser --session "$S" wait --url "**/app*"
+  agent-browser --session "$S" snapshot -i | grep -E 'Google Account:|Selected model:'
+done
+```
+
+Look for `link "Google Account: <Full Name> (<email@domain>)"` and verify the tier (`Ultra`, `Pro`, etc.) in `read` output before assigning tasks.
+
+---
+
+### Pattern B (Single Approval Prompt, One Orchestrator Polling Multiple Tabs): Labeled Tabs + Stable `targetId`s in One Session
+
+If you have a single orchestrator (no concurrent subprocesses sharing the session) and want **only one** Chrome remote-debugging approval prompt while managing several Gemini tabs:
+
+```bash
+# Attach once and open tab for account 0
+agent-browser --session gemini-pool --auto-connect --pin-tab open "https://gemini.google.com/u/0/app"
+
+# Open additional labeled tabs in the same session
+agent-browser --session gemini-pool tab new --label acct1 "https://gemini.google.com/u/1/app"
+agent-browser --session gemini-pool tab new --label acct2 "https://gemini.google.com/u/2/app"
+
+# Inspect stable CDP targetIds and labels
+agent-browser --session gemini-pool tab list --json
+```
+
+Direct commands to a specific tab by switching to its **label** (or its stable CDP **`targetId`**, never relying on ephemeral `t<N>` counters across restarts) and immediately re-snapshotting:
+
+```bash
+# Target acct1 strictly
+agent-browser --session gemini-pool tab acct1
+agent-browser --session gemini-pool snapshot -i
+agent-browser --session gemini-pool fill @e105 "Audit crates/foo..."
+agent-browser --session gemini-pool click @e106
+
+# Switch to acct2 (or by targetId from `tab list --json`)
+agent-browser --session gemini-pool tab acct2
+agent-browser --session gemini-pool snapshot -i
+```
+
+**Strict rules for Pattern B:**
+- Never reuse `@eN` refs from one tab after switching to another tab — `snapshot -i` populates refs for the currently active tab only.
+- Never let two parallel shells share the same `--session` in Pattern B; their `tab <label>` switches will race. For parallel callers, always use **Pattern A**.
+
+---
+
+### Pattern C (Multiple Separate Chrome Profiles / Separate Cookie Jars)
+
+If your Gemini accounts are signed into **different Chrome profiles** rather than Google multi-login `/u/0/`, `/u/1/` inside one profile:
+
+1. **Two profile windows inside one Chrome process** (e.g., `Default` and `Profile 1`):
+   - Both windows share Chrome's single CDP endpoint, so `tab new <url>` may open in whichever profile window was last focused.
+   - Instead, manually open `https://gemini.google.com/app` in each Chrome profile window, list all tabs with `tab list --json`, identify each tab's `targetId`, and pin a separate `--session` to each `targetId`:
+     ```bash
+     agent-browser --session probe --auto-connect tab list --json
+     agent-browser --session probe close
+
+     # Pin one dedicated session to each profile window's existing Gemini tab
+     agent-browser --session gemini-work --auto-connect --pin-tab tab "<TARGET_ID_WORK>"
+     agent-browser --session gemini-personal --auto-connect --pin-tab tab "<TARGET_ID_PERSONAL>"
+     ```
+2. **Completely separate Chrome processes** launched with different `--user-data-dir` and `--remote-debugging-port`:
+   ```bash
+   agent-browser --session gemini-work --cdp 9222 --pin-tab open "https://gemini.google.com/app"
+   agent-browser --session gemini-personal --cdp 9223 --pin-tab open "https://gemini.google.com/app"
+   ```
+
+---
+
+### Prevent Background Tab Throttling During Active Runs
+
+Chrome throttles background tabs to ~1 Hz timers and stops animation frames, which slows down or stalls streaming updates and `agent-browser` queries on non-focused tabs.
+
+Enable `tab keep live` on each pinned tab that is actively running a Gemini task, and restore `tab keep throttled` when the task finishes:
+
+```bash
+agent-browser --session gemini-u0 tab keep live
+# ... run task & download artifact ...
+agent-browser --session gemini-u0 tab keep throttled
+agent-browser --session gemini-u0 close
+```
+
+---
+
+## 3. Configuring Mode, Model, and Thinking Effort
+
+Gemini's web UI (`https://gemini.google.com/app`) exposes two top-level modes below the prompt box, plus model and thinking-level selectors:
+
+| Mode | Best For | Execution Environment | Artifact Output |
+|---|---|---|---|
+| **Chat** (`tab "Chat"`) | Fast code review, design critique, reviewing uploaded files/diffs, Canvas documents | Chat + Canvas editor (no outbound `git clone` shell) | Canvas (`Export -> Download .md` or `Export to Docs`) |
+| **Task** (`tab "Task"`) | End-to-end repo audits, bug-fixing with tests/linters, implementing features across multi-file repos | Remote computer sandbox with shell, network (if allowed), toolchain installation, file creation | Downloadable `.zip` / `.patch` / files (`contribution.usercontent.google.com`) |
+
+### Step-by-Step UI Setup (Example: Task Mode, 4 Neon, Medium Effort)
+
+Always use `snapshot -i` to discover fresh `@eN` refs rather than hardcoding ref numbers:
+
+```bash
+S=gemini-u0
+
+# 1. Open fresh chat and wait for hydration
+agent-browser --session "$S" open "https://gemini.google.com/u/0/app"
+agent-browser --session "$S" wait --url "**/app*"
+agent-browser --session "$S" wait 2000
+agent-browser --session "$S" tab keep live
+agent-browser --session "$S" snapshot -i | tail -45
+
+# 2. Open model selector (`button "Selected model: ..."`)
+agent-browser --session "$S" click @<MODEL_BTN_REF>
+agent-browser --session "$S" wait 300
+agent-browser --session "$S" snapshot -i | tail -35
+
+# 3. Choose model (e.g., `menuitemradio "Deeper analysis 4 Neon"` or `"Code & complex work 4 Carbon"`)
+agent-browser --session "$S" click @<NEON_REF>
+agent-browser --session "$S" wait 300
+
+# 4. Re-open model menu, expand `menuitem "Thinking level ..."`, select Low / Medium / High
+agent-browser --session "$S" click @<MODEL_BTN_REF>
+agent-browser --session "$S" wait 300
+agent-browser --session "$S" snapshot -i | tail -35
+agent-browser --session "$S" click @<THINKING_LEVEL_REF>
+agent-browser --session "$S" wait 300
+agent-browser --session "$S" snapshot -i | tail -35
+agent-browser --session "$S" click @<MEDIUM_REF>
+
+# 5. Switch to Task mode (`tab "Task"`) if doing repo/shell work
+agent-browser --session "$S" click @<TASK_TAB_REF>
+agent-browser --session "$S" wait 500
+agent-browser --session "$S" snapshot -i | tail -30
+```
+
+Verify the snapshot shows:
+- `tab "Task" [selected, ...]` (or `tab "Chat" [selected, ...]`)
+- `textbox "Describe a task"` (Task mode) or `textbox "Ask Gemini"` (Chat mode)
+- Announcement text such as `Neon Medium selected` and `button "Selected model: Neon"`.
+
+---
+
+## 4. Attaching Local Files (Specs, Diffs, Tarballs, Logs)
+
+When working on a **private repository**, a **local uncommitted branch**, or a **specific design doc / failing log**, attach files directly instead of relying on public `git clone`.
+
+Gemini renders hidden `<input type="file">` controls in the DOM:
+- `input[type="file"][multiple]` (with `webkitdirectory === false`) → **Upload files** (text, code, `.patch`, `.zip`, `.tar.gz`, PDF, etc.)
+- `input[type="file"][accept="image/*"]` → **Upload image**
+- `input[type="file"][webkitdirectory]` → **Upload folder**
+
+Upload without triggering a native OS file picker:
+
+```bash
+agent-browser --session "$S" upload 'input[type="file"][multiple]' /abs/path/to/context.tar.gz
+agent-browser --session "$S" wait 3000
+
+# Confirm upload finished: look for `button "Remove context.tar.gz"` and HTTP 200 on ProcessFile
+agent-browser --session "$S" snapshot -i | grep -i "Remove "
+agent-browser --session "$S" network requests --filter ProcessFile
+```
+
+Wait until **both** the attachment chip appears in the snapshot **and** `POST .../BardFrontendService/ProcessFile` has returned `200` before clicking **Send message**.
+
+---
+
+## 5. Prompting for Bug Audits, Fixes, and New Features
+
+Remote tasks succeed or fail largely on how cleanly the prompt specifies **scope, verification bar, and deliverable format**. Always request a single self-contained `.zip` archive with a `git apply`-ready patch so local verification is fast and auditable.
+
+### Template A: Bug Audit & Verified Patch Package (Public Repo)
+
+```text
+Please run `git clone https://github.com/<org>/<repo>.git` (checkout branch/commit `<ref>`),
+audit `<target crates/dirs>` for real correctness, soundness, edge-case, overflow, concurrency,
+and security bugs, implement minimal fixes with regression tests for each confirmed bug, and
+verify all modified crates with `<test and lint commands, e.g., cargo test ... and cargo clippy -- -D warnings>`.
+
+Package the results into a single downloadable `.zip` file (`<name>-fixes.zip`) containing:
+1. `<name>-fixes.patch` — clean `git diff` against base commit, ready for `git apply`.
+2. `files/` — full copies of every modified or added file at its repo-relative path.
+3. `AUDIT_REPORT.md` — base commit hash, and for each bug: exact file/symbol, root cause,
+   concrete failure input & wrong output, fix summary, regression test name, and exact
+   verification commands with pass counts.
+```
+
+### Template B: New Feature Implementation (Public Repo or Attached Tarball/Spec)
+
+```text
+Using the repository at `<url or attached repo.tar.gz>` and the attached specification (`SPEC.md`),
+implement `<feature>` strictly matching the invariants and API surface in `SPEC.md`:
+- Follow all repository coding standards (e.g., no `unsafe`, no `unwrap()`, doc comments, formatting).
+- Add unit, integration, and negative-control tests proving every error path and edge case.
+- Run `<build, test, clippy/linter commands>` and fix every warning or failure.
+
+Package the finished work into a downloadable `.zip` file (`<feature>.zip`) containing:
+1. `<feature>.patch` (`git diff` against base commit, including new files via `git diff --cached` or `git format-patch`).
+2. `files/` (all modified and newly created files).
+3. `IMPLEMENTATION_REPORT.md` (design decisions, file inventory, test matrix, and verification command outputs).
+```
+
+### Submitting & Capturing Diagnostics
+
+Clear logs before clicking **Send message** so any failure is isolated to the current run:
+
+```bash
+agent-browser --session "$S" console --clear
+agent-browser --session "$S" errors --clear
+agent-browser --session "$S" network requests --clear
+
+agent-browser --session "$S" fill @<TEXTBOX_REF> "<PROMPT>"
+agent-browser --session "$S" snapshot -i | tail -15     # grab fresh ref for `button "Send message"`
+agent-browser --session "$S" click @<SEND_REF>
+```
+
+---
+
+## 6. Handling Interactive Consent & Security Approval Prompts (Mandatory Guardrail)
+
+Autonomous **Task** mode pauses whenever it needs user consent for sensitive operations. In practice, three approval prompts occur:
+
+1. **First-time Task mode opt-in:** *"Hand off tasks to Gemini"* (`No thanks` / `Continue`) — Google Terms, Use Policy & Privacy Notice.
+2. **Account-wide remote network access:** *"Turn on network access for remote computer?"* (`Don't allow` / `Allow`) — persists in Gemini Settings across tasks.
+3. **Sensitive shell commands inside the sandbox:** *"Run Command"* (`Don't allow` / `Allow`, with `Expand text` and `Review risks`) — e.g., `curl` downloading `rustup` or third-party installers.
+
+**Non-negotiable rule for agents:**
+- **Never** silently click **Continue** or **Allow** on ToS/privacy opt-ins, account-wide permission changes, or arbitrary external shell commands without explicit user approval.
+- Note that previously answered prompts remain in the DOM with `[disabled]` on their buttons. Distinguish a **live pending prompt** from a historical one by checking:
+  - `Waiting for your input` in `read` output, AND
+  - an **enabled** (not `[disabled]`) `button "Allow"` or `button "Continue"` in `snapshot -i`.
+- When detected, quote the exact prompt heading and command text to the user and pause until they click **Allow** in Chrome (or explicitly instruct you to click it).
+
+---
+
+## 7. Monitoring Long-Running Tasks & Multi-Tab Polling
+
+Complex multi-crate audits or feature builds routinely run for **5–15+ minutes**. Poll periodically (every 30–60 seconds via an event/timer scheduler — never tight-loop or block in shell `sleep`):
+
+```bash
+# Single status check for one session (repeat across sessions for parallel runs)
+agent-browser --session "$S" get url
+agent-browser --session "$S" read | tail -50
+agent-browser --session "$S" snapshot -i | grep -E 'Stop response|Allow|Continue|Download |Export|Complete'
+agent-browser --session "$S" errors
+agent-browser --session "$S" console
+```
+
+### State Machine Signals
+
+| Signal in `read` / `snapshot -i` | Meaning | Next Action |
+|---|---|---|
+| `button "Stop response"` present | Task is actively running | Keep waiting; check again in 30–60s |
+| `Waiting for your input` + enabled `button "Allow"` / `button "Continue"` | Paused for user approval | Report exact prompt/command to user; wait for approval |
+| `Stop response` gone + `check_circle Complete` + `link "Download <name>"` | Task finished with downloadable artifact | Proceed to Section 8 (Download) |
+| `Stop response` gone + `region "<Title>"` with `button "Export"` | Chat finished with Canvas artifact | Open `Export` → click `Download .md` |
+| Error banner / non-200 Gemini request / stuck >5 min with unchanged `read` tail | Failure or stall | Inspect `errors`, `console`, and `network requests` (Section 10) |
+
+---
+
+## 8. Downloading Artifacts Over CDP (`--auto-connect` / `--cdp`)
+
+### Critical Quirk: Do Not Use `agent-browser download` Over CDP
+
+`agent-browser download <sel> <path>` fails on attached Chrome instances with:
+```text
+✗ download is not supported over --cdp, --auto-connect, or a provider
+```
+
+### Working Download Procedure
+
+Instead, click the download link/menu item directly so Chrome downloads it into Chrome's configured download directory (typically `~/Downloads`), then verify the file on disk:
+
+```bash
+# 1. Snapshot ~/Downloads timestamps before clicking
+ls -lt "$HOME/Downloads" | head -5
+
+# 2. For Task mode file/zip artifacts: click `link "Download <name>"`
+#    (href is https://contribution.usercontent.google.com/download?...&filename=<name>.zip)
+agent-browser --session "$S" get attr @<DOWNLOAD_LINK_REF> href
+agent-browser --session "$S" click @<DOWNLOAD_LINK_REF>
+
+#    (Or for Canvas artifacts: click `button "Export"`, snapshot, then click `menuitem "Download .md"`)
+
+# 3. Wait for download to finish (no .crdownload remaining)
+agent-browser --session "$S" wait 5000
+ls -lt "$HOME/Downloads" | head -5
+
+# 4. Verify archive integrity immediately before unpacking
+unzip -t "$HOME/Downloads/<name>.zip"
+unzip -l "$HOME/Downloads/<name>.zip"
+```
+
+---
+
+## 9. Local Independent Verification & Integration
+
+**Never apply a remote AI-generated patch directly onto your working branch without independent verification.** Remote sandboxes can have stale base commits, incomplete test runs, false-positive bug reports, or regressions in crates they did not compile.
+
+Follow this integration checklist for every downloaded `.zip`:
+
+1. **Extract into a scratch directory** (never directly into your repo):
+   ```bash
+   SCRATCH="$(mktemp -d /tmp/gemini-patch-XXXXXX)"
+   unzip "$HOME/Downloads/<name>.zip" -d "$SCRATCH"
+   ```
+2. **Read `AUDIT_REPORT.md` / `IMPLEMENTATION_REPORT.md` and inspect every hunk of `<name>.patch`** against actual local source files and design docs. Reject false positives, speculative refactors, or fixes that violate project invariants.
+3. **Test application in an isolated worktree or branch:**
+   ```bash
+   git -C /path/to/repo worktree add "$SCRATCH/wt" HEAD
+   git -C "$SCRATCH/wt" apply --check "$SCRATCH/<name>.patch"
+   git -C "$SCRATCH/wt" apply "$SCRATCH/<name>.patch"
+   ```
+4. **Verify negative controls:** Confirm each new regression test actually **fails** before the fix and **passes** after the fix (a test that passes without the fix proves nothing).
+5. **Run the full local verification suite** across the whole workspace (not just the single crate the remote sandbox checked): formatting, full unit + integration + doc tests, linters (`clippy --all-targets --all-features -D warnings`), coverage, and benchmarks as applicable.
+6. **Cherry-pick / port only verified fixes** into your main workspace, commit cleanly, and **clean up everything**:
+   ```bash
+   git -C /path/to/repo worktree remove --force "$SCRATCH/wt"
+   rm -rf --one-file-system --preserve-root=all "$SCRATCH"
+   ```
+
+---
+
+## 10. Diagnostics, Cleanup, and Troubleshooting
+
+### Inspecting Account Quota or Hidden API Errors
+
+If Gemini refuses prompts, downgrades models, or silently fails, capture a short HAR around the failing action, inspect only status codes and relevant GraphQL payloads, and **delete the HAR immediately** (HAR files contain live session cookies and auth headers):
+
+```bash
+agent-browser --session "$S" network har start
+# ... reproduce the failing click/send ...
+agent-browser --session "$S" network har stop /tmp/gemini-diag.har
+```
+
+Check `checkModeFeatureQuota` in `/tmp/gemini-diag.har` for:
+- `disabledModes` / `disabledActions` (non-empty means a mode/tool is restricted)
+- `fallback` / `hostFallbacks` (non-null means quota fallback is active)
+- `budgetWarningLevel` / `refillAt` (quota exhaustion / reset timestamp)
+- Any non-2xx HTTP status on `gemini.google.com`, `geminiweb-pa.clients6.google.com`, `push.clients6.google.com`, or `contribution.usercontent.google.com`.
+
+(Status `0` failures on `google-analytics.com`, `analytics.google.com`, `googleads.g.doubleclick.net`, or `play.google.com/log` are standard ad-blocker blocks and do not affect Gemini.)
+
+Always remove diagnostic HARs right after inspection:
+```bash
+rm -f /tmp/gemini-diag.har
+```
+
+### Clean Session Detach
+
+Closing a CDP-attached session detaches cleanly **without** closing your Chrome browser or your open tabs:
+
+```bash
+for S in gemini-u0 gemini-u1 gemini-u2; do
+  agent-browser --session "$S" tab keep throttled 2>/dev/null || true
+  agent-browser --session "$S" close 2>/dev/null || true
+done
+agent-browser session list
+```
+
+When all work is complete:
+- Disable remote debugging at `chrome://inspect/#remote-debugging`.
+- Optionally disable remote computer network access in Gemini Settings if you do not want it left enabled across future tasks.
+- Delete any temporary scratch files and downloaded test archives you no longer need.
+
+### Failures Met in Practice & Fixes
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `This browser or app may not be secure` on Google Sign-In | Launched automated Chromium instead of attaching to real Chrome | Close session, delete temp profile, enable `chrome://inspect/#remote-debugging`, attach with `--auto-connect` |
+| `Failed to read: Resource temporarily unavailable (os error 11)` on launch | `--profile Default` copying multi-GB Chrome profile into `/tmp` | Never pass `--profile Default`; `close` session (auto-deletes `/tmp/agent-browser-profile-*`), use `--auto-connect` |
+| `Auto-launch failed: No running Chrome instance found` | Remote debugging not enabled (`~/.config/google-chrome/DevToolsActivePort` missing) | Enable at `chrome://inspect/#remote-debugging` and retry |
+| `tab_gone: bound tab is gone` | Pinned session's remembered tab was closed | Re-bind with `agent-browser --session <S> tab new <url>` (or `tab list --json` + `tab <targetId>`) |
+| `tab_locked` | Another active `--pin-tab` session owns that tab | Use the owning `--session` or open a new tab (`tab new <url>`) in your own session |
+| `Ref @eN is from a document that is no longer loaded` | Page navigated, re-hydrated, or switched tabs since last snapshot | Run `snapshot -i` again and use the new refs |
+| `download is not supported over --cdp, --auto-connect` | `agent-browser download` only works on agent-launched browsers | Use `click @<ref>` and read the downloaded file from `~/Downloads` |
+| Wrong Google account opened at `/u/1/app` | Multi-login index order differs or index out of range fell back to `/u/0/` | Verify `link "Google Account: ..."` in `snapshot -i` for every tab before sending prompts |
+| Streaming updates lag or stall in background tabs | Chrome background tab throttling | Run `tab keep live` while active, then `tab keep throttled` before `close` |
