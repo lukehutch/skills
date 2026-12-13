@@ -371,6 +371,7 @@ agent-browser --session "$S" console
 | `Stop response` gone + `Complete` **without** the requested download button/link (or omitting a requested step) | Task stopped early or omitted packaging/verification | Send a targeted follow-up prompt in the **same** tab (do NOT reset the workspace) explicitly instructing it to finish the omitted step (e.g., verify tests and package `<name>.zip` with a clickable download link) |
 | `Stop response` gone + `region "<Title>"` with `button "Export"` | Chat finished with Canvas artifact | Open `Export` → click `Download .md` |
 | Error banner / non-200 Gemini request / stuck >5 min with unchanged `read` tail | Failure or stall | Inspect `errors`, `console`, and `network requests` (Section 10) |
+| Very slow `agent-browser` response times / tab UI sluggishness on long sessions | Gemini web UI has a quadratic DOM/render scaling slowdown on long or high-text sessions | Refresh the tab (`agent-browser --session "$S" reload && agent-browser --session "$S" wait 3000`); all conversation and remote VM state is persisted in the cloud so reloading is safe and restores responsiveness |
 
 ---
 
@@ -495,3 +496,4 @@ When all work is complete:
 | Streaming updates lag or stall in background tabs | Chrome background tab throttling | Run `tab keep live` while active, then `tab keep throttled` before `close` |
 | `"Cancel response generation?"` modal (`No` / `Yes, cancel`) | Clicking the square `Stop response` button while Gemini is still generating (the upward send arrow becomes a square stop icon during generation) | **Always click `No`** and wait for generation to finish — you cannot send a new prompt until the current response completes and the send arrow reappears |
 | Tab reaches `Complete` without a download button or misses a requested step | Gemini stopped early after toolchain setup or finished editing without packaging the `.zip` artifact | Wait until `Stop response` is gone, then send a direct follow-up prompt in the same tab telling it to complete the exact omitted step (without resetting the workspace) and output the clickable `.zip` download link |
+| Very long `agent-browser` response times / sluggish or unresponsive tab | Gemini web UI quadratic scaling bug in long or text-heavy sessions | Refresh the tab (`agent-browser --session <S> reload` or `location.reload()`); session history and remote VM state are saved in the cloud, so reloading restores speed without losing progress (and start a fresh `/u/<N>/app` chat once a tab accumulates too many turns) |
