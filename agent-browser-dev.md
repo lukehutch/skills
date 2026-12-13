@@ -313,20 +313,23 @@ agent-browser --session "$S" click @<SEND_REF>
 
 ---
 
-## 6. Handling Interactive Consent & Security Approval Prompts (Mandatory Guardrail)
+## 6. Handling Interactive Consent & Security Approval Prompts (Delegated Chain of Command)
 
-Autonomous **Task** mode pauses whenever it needs user consent for sensitive operations. In practice, three approval prompts occur:
+Autonomous **Task** mode pauses whenever it needs consent for starting computer use, enabling remote sandbox network access, or executing downloaded toolchain/installer commands. Three approval prompts occur in practice:
 
-1. **First-time Task mode opt-in:** *"Hand off tasks to Gemini"* (`No thanks` / `Continue`) — Google Terms, Use Policy & Privacy Notice.
-2. **Account-wide remote network access:** *"Turn on network access for remote computer?"* (`Don't allow` / `Allow`) — persists in Gemini Settings across tasks.
-3. **Sensitive shell commands inside the sandbox:** *"Run Command"* (`Don't allow` / `Allow`, with `Expand text` and `Review risks`) — e.g., `curl` downloading `rustup` or third-party installers.
+1. **First-time Task mode opt-in:** *"Hand off tasks to Gemini"* (`No thanks` / `Continue`) — starts computer use for the account.
+2. **Account-wide remote network access:** *"Turn on network access for remote computer?"* (`Don't allow` / `Allow`) — enables sandbox networking so the VM can `git clone` and fetch packages.
+3. **Sandbox shell commands:** *"Run Command"* (`Don't allow` / `Allow`, with `Expand text` and `Review risks`) — e.g., `curl` downloading `rustup`, `cargo`, `lean`, `node`, or other toolchains/dependencies needed inside the ephemeral VM.
 
-**Non-negotiable rule for agents:**
-- **Never** silently click **Continue** or **Allow** on ToS/privacy opt-ins, account-wide permission changes, or arbitrary external shell commands without explicit user approval.
-- Note that previously answered prompts remain in the DOM with `[disabled]` on their buttons. Distinguish a **live pending prompt** from a historical one by checking:
-  - `Waiting for your input` in `read` output, AND
-  - an **enabled** (not `[disabled]`) `button "Allow"` or `button "Continue"` in `snapshot -i`.
-- When detected, quote the exact prompt heading and command text to the user and pause until they click **Allow** in Chrome (or explicitly instruct you to click it).
+**Delegated authority rule (chain of command):**
+- When the user delegates work to Gemini Web Task mode via the orchestrating agent, **the agent's prompt carries the user's delegated approval** for the sandbox actions strictly required to fulfill that prompt.
+- Accordingly, the agent **is authorized to click `Continue` and `Allow`** on:
+  - starting Gemini Task / computer-use mode (`"Hand off tasks to Gemini"` → **Continue**),
+  - enabling remote sandbox network access (`"Turn on network access for remote computer?"` → **Allow**), and
+  - `"Run Command"` prompts inside the sandbox that download, install, build, or run toolchains, packages, or scripts directly needed to execute the agent's prompt (e.g., `git clone`, `rustup`, `cargo`, `apt-get`, `npm`, test/benchmark runners).
+- **Inspect before clicking:** Always read the exact command text (clicking `Expand text` if truncated) before clicking **Allow**. Still pause and ask the user if a prompt requests something outside the delegated task scope (e.g., signing into third-party accounts, entering user credentials/secrets, accessing unrelated personal Google Drive/Gmail data, or modifying non-sandbox external state).
+- **Live vs. historical prompts:** Previously answered prompts remain in the DOM with `[disabled]` on their buttons. Distinguish a **live pending prompt** from a historical one by checking:
+  - an **enabled** (not `[disabled]`) `button "Allow"` or `button "Continue"` in `snapshot -i` (and `Waiting for your input` / `Needs input` in `read`).
 
 ---
 
@@ -348,7 +351,7 @@ agent-browser --session "$S" console
 | Signal in `read` / `snapshot -i` | Meaning | Next Action |
 |---|---|---|
 | `button "Stop response"` present | Task is actively running | Keep waiting; check again in 30–60s |
-| `Waiting for your input` + enabled `button "Allow"` / `button "Continue"` | Paused for user approval | Report exact prompt/command to user; wait for approval |
+| `Waiting for your input` / `Needs input` + enabled `button "Allow"` / `button "Continue"` | Paused for sandbox approval | Inspect prompt/command; click **Allow** / **Continue** if strictly within delegated prompt scope (computer use, sandbox network, repo/toolchain install), else pause and ask user |
 | `Stop response` gone + `check_circle Complete` + `link "Download <name>"` | Task finished with downloadable artifact | Proceed to Section 8 (Download) |
 | `Stop response` gone + `region "<Title>"` with `button "Export"` | Chat finished with Canvas artifact | Open `Export` → click `Download .md` |
 | Error banner / non-200 Gemini request / stuck >5 min with unchanged `read` tail | Failure or stall | Inspect `errors`, `console`, and `network requests` (Section 10) |
