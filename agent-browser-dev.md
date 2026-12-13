@@ -297,6 +297,18 @@ Package the finished work into a downloadable `.zip` file (`<feature>.zip`) cont
 3. `IMPLEMENTATION_REPORT.md` (design decisions, file inventory, test matrix, and verification command outputs).
 ```
 
+### Reusing Warm VM Sessions (`git pull` Latest `main`)
+
+After downloading a completed `.zip` from a Gemini Task tab, you can reuse the **same** tab and its already-warm VM (keeping installed toolchains like Rust/`cargo` and incremental build caches) for the next task. Whenever commits have landed on `main` since the previous query in that session, **always instruct the follow-up prompt to pull the latest `main` first** (cleaning away prior uncommitted edits from the completed task):
+
+```text
+First discard edits from the completed task and sync to the latest `origin/main` before starting:
+`git checkout -- . && git clean -fd && git pull --ff-only origin main`
+(or `git fetch origin && git reset --hard origin/main`), and record `git rev-parse HEAD` as the base commit in your report.
+```
+
+(Only omit the reset/pull when explicitly continuing an unfinished task in the same workspace — e.g. `"Continue and finish what you were doing. Then: ..."`.)
+
 ### Submitting & Capturing Diagnostics
 
 Clear logs before clicking **Send message** so any failure is isolated to the current run:
