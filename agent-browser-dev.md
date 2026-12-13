@@ -347,12 +347,58 @@ Autonomous **Task** mode pauses whenever it needs consent for starting computer 
 
 ---
 
-## 7. Monitoring Long-Running Tasks & Multi-Tab Polling
+## 7. Monitoring Long-Running Tasks: Event-Driven DOM Watcher vs. 60-Second Polling
 
-Complex multi-crate audits or feature builds routinely run for **5–15+ minutes**. Poll periodically (every 30–60 seconds via an event/timer scheduler — never tight-loop or block in shell `sleep`):
+Complex multi-crate audits or feature builds routinely run for **5–15+ minutes**. Prefer an **event-driven `MutationObserver` DOM watcher** when using per-tab sessions (Pattern A); otherwise poll every **60 seconds** via an event/timer scheduler (never tight-loop or block in shell `sleep`).
+
+### Option 1 (Preferred for Pattern A — Zero Polling): `MutationObserver` Promise via `agent-browser eval`
+
+`agent-browser eval` natively awaits top-level JavaScript `Promise`s (CDP `Runtime.evaluate` with `awaitPromise: true`), and `AGENT_BROWSER_DEFAULT_TIMEOUT` (or `--default-timeout <ms>`) raises the action timeout above the 25s default. Because Pattern A gives each tab its own independent `--session` daemon, you can launch one background `agent-browser --session gemini-uN eval --stdin` command per tab and let your agent runtime wake you **reactively** the millisecond an approval prompt, download artifact, cancel dialog, or completion state appears in the DOM — with **zero JS/shell polling loops** and **zero extra CDP connections**:
 
 ```bash
-# Single status check for one session (repeat across sessions for parallel runs)
+# Run as a background task per Pattern A pinned session (exits immediately on DOM state change)
+AGENT_BROWSER_DEFAULT_TIMEOUT=600000 agent-browser --session gemini-u0 eval --stdin <<'EOF'
+new Promise((resolve) => {
+  const prevDls = document.querySelectorAll('a[href*="contribution.usercontent.google.com"], button[aria-label*="Download"]').length;
+  const classify = () => {
+    const body = document.body.innerText || "";
+    const tail = body.slice(-1200);
+    if (/Cancel response generation/i.test(body)) return { event: "cancel_dialog" };
+    const needAllow = /Waiting for your input|flagged as potentially unsafe|Hand off tasks to Gemini|Are you sure you want to proceed|Allow Gemini to/i.test(tail);
+    const liveAllow = needAllow && [...document.querySelectorAll("button")].some(
+      (b) => b.offsetParent && !b.disabled && /^(Allow|Continue|Proceed|Approve|Confirm)$/i.test((b.innerText || b.getAttribute("aria-label") || "").trim())
+    );
+    if (liveAllow) return { event: "approval_needed", tail: tail.slice(-300) };
+    const stop = !![...document.querySelectorAll("button")].find(
+      (b) => b.offsetParent && /stop response/i.test(b.getAttribute("aria-label") || "")
+    );
+    const curDls = document.querySelectorAll('a[href*="contribution.usercontent.google.com"], button[aria-label*="Download"]').length;
+    if (!stop && curDls > prevDls) return { event: "download_ready", count: curDls };
+    if (!stop && /\bComplete\b/.test(tail.slice(-300))) return { event: "complete_no_download", tail: tail.slice(-300) };
+    return null;
+  };
+  let timer = null, safety = null;
+  const finish = (res) => { obs.disconnect(); clearTimeout(timer); clearTimeout(safety); resolve(res); };
+  const check = () => { const hit = classify(); if (hit) finish(hit); };
+  const obs = new MutationObserver(() => { clearTimeout(timer); timer = setTimeout(check, 250); });
+  obs.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled", "aria-label"] });
+  safety = setTimeout(() => finish({ event: "timeout" }), 540000);
+  check(); // race-free initial check in case the event fired before attaching
+})
+EOF
+```
+
+**Trade-offs & multi-tab note:**
+- **Pattern A (one `--session` per tab):** Works concurrently across all N tabs in pure `agent-browser` — each tab's watcher resolves independently as a background task.
+- **Pattern B (one shared `--session` across N tabs):** A single `agent-browser` session daemon serializes commands on one active tab cursor, so an `eval` Promise blocks that session on one tab at a time. To watch all N tabs concurrently without N Chrome approval prompts, either use **60-second polling** (Option 2 below) or attach a lightweight single-socket CDP multiplexer (Python `websockets` / Node `WebSocket` connected to `DevToolsActivePort` using `Target.attachToTarget(flatten: true)` + `Runtime.addBinding("__geminiNotify")` + the same `MutationObserver` pushing `Runtime.bindingCalled` events from every tab over one socket).
+- **Tab reload caveat:** If a tab navigates or reloads (e.g., to clear Gemini's UI slowdown), the in-page `MutationObserver` is destroyed and the `eval` promise rejects; catch non-zero exit codes and re-attach the watcher.
+
+### Option 2 (Pattern B / Multi-Tab Fallback): 60-Second Polling
+
+When driving multiple tabs inside one shared `--session` (Pattern B), poll every **60 seconds** via a timer scheduler (never tight-loop or block in shell `sleep`):
+
+```bash
+# Single status check for one session (repeat across sessions/tabs every 60s)
 agent-browser --session "$S" get url
 agent-browser --session "$S" read | tail -50
 agent-browser --session "$S" snapshot -i | grep -E 'Stop response|Allow|Continue|Download |Export|Complete'
@@ -364,7 +410,7 @@ agent-browser --session "$S" console
 
 | Signal in `read` / `snapshot -i` | Meaning | Next Action |
 |---|---|---|
-| `button "Stop response"` (square stop icon replacing upward send arrow) present | Task is actively running — you **cannot** send a new prompt until it finishes | **NEVER click `Stop response` or cancel an active run.** Keep waiting and poll again in 30–60s; wait until the square stop icon returns to the upward send arrow. If a `"Cancel response generation?"` dialog (`No` / `Yes, cancel`) ever appears, **always click `No`**. |
+| `button "Stop response"` (square stop icon replacing upward send arrow) present | Task is actively running — you **cannot** send a new prompt until it finishes | **NEVER click `Stop response` or cancel an active run.** Keep waiting (with a `MutationObserver` watcher or 60-second poll interval); wait until the square stop icon returns to the upward send arrow. If a `"Cancel response generation?"` dialog (`No` / `Yes, cancel`) ever appears, **always click `No`**. |
 | `heading "Hand off tasks to Gemini"` + enabled `button "Continue"` | First-time Task mode opt-in modal | Click **Continue** immediately (covered by delegated chain-of-command authority) |
 | `Waiting for your input` / `Needs input` + enabled `button "Allow"` | Paused for sandbox network, `Run Command`, or `"flagged as potentially unsafe"` VM shell approval | Click **Allow** automatically without asking the user (safe inside the credential-free ephemeral VM sandbox); only pause for non-sandbox credential/account/personal-data requests |
 | `Stop response` gone + `check_circle Complete` + `link "Download <name>"` | Task finished with downloadable artifact | Proceed to Section 8 (Download) |
