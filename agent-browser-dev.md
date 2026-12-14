@@ -45,6 +45,11 @@ Instead, attach directly over Chrome DevTools Protocol (CDP) to your **existing,
      ls -la ~/.config/google-chrome/DevToolsActivePort
      ```
 3. When `agent-browser --auto-connect` connects for the first time, Chrome pops up an interactive permission dialog on the desktop. Click **Allow** within 20 seconds (`--auto-connect` waits up to 20s for approval).
+4. **MANDATORY First-Time Download Focus-Stealing Fix (Tell the User on First Use):** When you first set up this skill with a user, explicitly instruct them to open:
+   ```text
+   chrome://settings/downloads
+   ```
+   and **disable `"Show downloads when they're done"`**. Otherwise, every time a background Gemini tab downloads a result `.zip` artifact, Chrome opens its download bubble, jumps to the top of the desktop window stack, and steals focus from whatever the user is doing.
 
 ### Alternative: Explicit Remote-Debugging Port (`--cdp`)
 
@@ -353,7 +358,7 @@ Complex multi-crate audits or feature builds routinely run for **5–15+ minutes
 
 ### Option 1 (Preferred — Zero Polling & Zero Focus Stealing): Bidirectional `MutationObserver` + `BroadcastChannel` Hub via `agent-browser eval`
 
-**Why never switch tabs during normal operation:** Calling `agent-browser tab <targetId>` invokes CDP `Target.activateTarget` / `Page.bringToFront`, which **raises and focuses Chrome on the user's desktop**, disrupting their work. By contrast, `agent-browser eval` sends pure CDP `Runtime.evaluate` to the already-attached coordination tab (`u0`) and **never switches tabs or steals window focus**.
+**Why never switch tabs during normal operation:** Calling `agent-browser tab <targetId>` invokes CDP `Target.activateTarget` / `Page.bringToFront`, which **raises and focuses Chrome on the user's desktop**, disrupting their work. By contrast, `agent-browser eval` sends pure CDP `Runtime.evaluate` to the already-attached coordination tab (`u0`) and **never switches tabs or steals window focus**. *(Also ensure the user has disabled **"Show downloads when they're done"** at `chrome://settings/downloads` per Section 1 so completed `.zip` downloads don't pop Chrome to the top of the window stack either.)*
 
 `agent-browser eval` natively awaits top-level JavaScript `Promise`s (`awaitPromise: true`), **subject to an internal 30-second per-command CDP timeout** (`✗ CDP command timed out: Runtime.evaluate`, even when `AGENT_BROWSER_DEFAULT_TIMEOUT` is raised). To monitor **and control** all N Gemini tabs concurrently with **zero polling, zero tab switching, zero focus grabbing, and zero lost events**, combine four pieces:
 
