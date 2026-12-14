@@ -391,6 +391,7 @@ agent-browser --session gemini-pool eval --stdin <<'EOF'
   const bc = new BroadcastChannel("zed-gemini-pool-bus");
   const queue = [], bgLog = [];
   let waiter = null;
+  window.__zedHubQueue = queue;
   window.__zedHubDeliver = (msg) => {
     msg = msg || {};
     if (msg.actionable || msg.trigger) {
@@ -428,8 +429,35 @@ PY
 
 **Trade-offs & important notes:**
 - **Zero polling, works for both Pattern A and Pattern B:** Neither the hub nor any tab polls the DOM; all detection is pushed directly by Chrome's native W3C `MutationObserver` over `BroadcastChannel`.
-- **Single-session command serialization (Pattern B):** While the background loop is awaiting `window.__zedHubPopOrWait(20000)`, `gemini-pool` is busy on `watcher-hub`. When an actionable event wakes you up, the loop exits and frees `gemini-pool` to download artifacts / send follow-ups, after which you re-arm the loop. (To interact with a tab manually before an event fires, stop the watcher task first, run your commands, then re-arm.)
+- **Single-session command serialization (Pattern B):** While the background loop is awaiting `window.__zedHubPopOrWait(20000)`, `gemini-pool` is busy on `watcher-hub` (or `u0`). When an actionable event wakes you up, the loop exits and frees `gemini-pool` to download artifacts / send follow-ups, after which you re-arm the loop. (To interact with a tab manually before an event fires, stop the watcher task first, run your commands, then re-arm.)
 - **Tab reload caveat:** Reloading a Gemini tab (e.g. to clear Gemini's UI slowdown) destroys that tab's in-page `MutationObserver`; re-inject the observer snippet on that tab right after reloading. (Keeping the hub on `/robots.txt` ensures the hub itself never slows down or reloads.)
+
+### Hub Queue Drain Bugfix & Keep-Alive / Post-Restart Protocol
+
+When running long multi-tab fleets across session restarts or pauses, follow these reliability rules:
+
+1. **Expose & call an explicit `drain` command — NEVER loop `watch --timeout` to flush stale events:**
+   - **Bug fixed:** If an orchestrator restarts after hours of background activity, hundreds of stale `complete` / `download_ready` events can sit buffered inside the hub's `window.__zedHubQueue` array. Calling `watch` in a loop with a `--timeout` flag (which `watch` ignores because `watch` blocks until an event pops) both swallows fresh completions and can hang or drop notifications.
+   - **Correct clean-rearm sequence (every time before starting `watch`):**
+     ```bash
+     # 1. Atomically empty any stale buffered events in the hub queue
+     python3 "$BUS" drain
+     # 2. Query all worker tabs live over BroadcastChannel (zero focus grab)
+     python3 "$BUS" status
+     # 3. Handle any already-idle / completed / OOM tabs found in `status`, then arm plain `watch`
+     python3 "$BUS" watch
+     ```
+   - Ensure `drain` clears the exact live queue array bound by the hub (`window.__zedHubQueue` / `window.__zedHubQueueV2`, deduplicated if aliased) via `q.length = 0`.
+
+2. **Keep-Alive & Post-Restart Recovery Checklist:**
+   - **Always restart the background `watch` process** immediately after any agent restart, compaction, or `"restart all agents"` instruction, and after finishing any manual `status` / `prompt` / `download` turn.
+   - **Keep the hub and coordinator alive across tab closures or account quota exhaustion:**
+     - Run `status` right after re-attaching; verify every registered worker tab replies (`partial: false`). If any tab reloaded or was closed, re-inject the observer on it (`install`) or re-anchor the hub on another live `/u/<N>/` tab (`Option 1A`) or fresh `robots.txt` tab (`Option 1B` with user notice) so monitoring never goes dark.
+     - If your orchestrating coordinator shares CLI/OAuth accounts with helper workers, verify which profile backs the live coordinator (without printing emails/credentials) and keep that account reserved for the coordinator — rotating the coordinator to a healthy account if its quota depletes so the hub watcher and dispatch loop never stall.
+   - **Immediately audit `stopBtn=false` tabs for silent OOM / tool-retry pauses:**
+     - Gemini Task VMs occasionally hit container memory limits during parallel compilation (e.g. Rust `cargo` linking) or transient tool-retry errors and transition to `Complete` (`stopBtn: false`) **without** producing the requested `.zip`.
+     - Whenever `status` shows `stopBtn: false` with no new `.zip` artifact, inspect `tail` and immediately send an in-place resume prompt (do **not** reset the workspace) with low-RAM build guidance, e.g.:
+       `"Continue and finish what you were doing without resetting the workspace. Limit build parallelism to avoid container OOM (export CARGO_BUILD_JOBS=2 or 1, avoid rebuilding unchanged crates), complete verification, and package <name>.zip with a clickable download link."`
 
 ### Option 2 (Pattern B / Multi-Tab Fallback): 60-Second Polling
 
@@ -494,6 +522,26 @@ SCRATCH="$(mktemp -d /tmp/gemini-patch-XXXXXX)"
 unzip -q "$HOME/Downloads/<name>.zip" -d "$SCRATCH"
 rm -f "$HOME/Downloads/<name>.zip"
 ```
+
+### Zero-Focus `<a href>` Download Fallback (No Tab Switch)
+
+Some Gemini Task responses render downloadable archives as direct `<a href="https://contribution.usercontent.google.com/download?...">` links (or Chrome may throttle automatic background multi-file downloads). Rather than switching tabs and stealing focus, fetch the artifact directly in-page using the authenticated Chrome session (`credentials: 'include'`) and stream base64 back through `eval` on the hub (or via a `fetch_b64` RPC action):
+
+```javascript
+// Evaluate in-page when `href` is a contribution.usercontent.google.com/download URL
+(async (href) => {
+  const r = await fetch(href, { credentials: 'include' });
+  if (!r.ok) return JSON.stringify({ ok: false, status: r.status });
+  const buf = new Uint8Array(await r.arrayBuffer());
+  let bin = '';
+  for (let i = 0; i < buf.length; i += 0x8000) {
+    bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+  }
+  return JSON.stringify({ ok: true, bytes: buf.length, b64: btoa(bin) });
+})(HREF)
+```
+
+Decode the returned `b64` directly to a `/tmp/<name>.zip` scratch file, verify with `unzip -t`, unpack, and remove the temp zip.
 
 ### Auto-Dismissing Periodic `"Try a short break"` Modals
 
@@ -604,5 +652,7 @@ When all work is complete:
 | Streaming updates lag or stall in background tabs | Chrome background tab throttling | Run `tab keep live` while active, then `tab keep throttled` before `close` |
 | `"Cancel response generation?"` modal (`No` / `Yes, cancel`) | Clicking the square `Stop response` button while Gemini is still generating (the upward send arrow becomes a square stop icon during generation) | **Always click `No`** and wait for generation to finish — you cannot send a new prompt until the current response completes and the send arrow reappears |
 | `"Try a short break"` digital-wellbeing modal (`Got it`) | Periodic Gemini nudge overlay (`mat-dialog-container[role="dialog"].mdc-dialog--open` with `.digital-wellbeing-nudge-actions button.dismiss-button`) | Dismiss automatically anytime it appears by clicking `.digital-wellbeing-nudge-actions button, button.dismiss-button` (`"Got it"`) inside the `MutationObserver` (and before submitting a follow-up prompt) |
-| Tab reaches `Complete` without a download button or misses a requested step | Gemini stopped early after toolchain setup or finished editing without packaging the `.zip` artifact | Wait until `Stop response` is gone, then send a direct follow-up prompt in the same tab telling it to complete the exact omitted step (without resetting the workspace) and output the clickable `.zip` download link |
+| Tab reaches `Complete` without a download button or misses a requested step | Gemini stopped early after toolchain setup, hit a container OOM during parallel builds, or finished editing without packaging the `.zip` artifact | Wait until `Stop response` is gone, then send a direct follow-up prompt in the same tab telling it to continue without resetting the workspace, cap parallelism (e.g. `CARGO_BUILD_JOBS=2` or `1` if OOM occurred), and output the clickable `.zip` download link |
+| Watcher stalls, loops on old events, or drops fresh completions after a restart | Stale events piled up in `window.__zedHubQueue` or a `watch --timeout` loop swallowed completions; or `drain` cleared a different property name than the hub queue | Expose the exact hub queue array (`window.__zedHubQueue`), run `drain` → `status` (handle any idle/OOM tabs) → plain `watch` (never pass `--timeout` to `watch`), and re-arm `watch` after every restart or manual RPC turn |
+| Background `.zip` click does not save into `~/Downloads` | Chrome multiple-download prompt pending or artifact rendered as an `<a href="https://contribution.usercontent.google.com/download?...">` link | Fetch the `href` in-page via `fetch(href, { credentials: 'include' })` → base64 over `agent-browser eval` (zero tab switch / zero focus grab) and decode straight into `/tmp` |
 | Very long `agent-browser` response times / sluggish or unresponsive tab | Gemini web UI quadratic scaling bug in long or text-heavy sessions | Refresh the tab (`agent-browser --session <S> reload` or `location.reload()`); session history and remote VM state are saved in the cloud, so reloading restores speed without losing progress (and start a fresh `/u/<N>/app` chat once a tab accumulates too many turns) |
