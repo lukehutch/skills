@@ -441,18 +441,25 @@ PY
 
 When running long multi-tab fleets across session restarts or pauses, follow these reliability rules:
 
-1. **Expose & call an explicit `drain` command — NEVER loop `watch --timeout` to flush stale events:**
-   - **Bug fixed:** If an orchestrator restarts after hours of background activity, hundreds of stale `complete` / `download_ready` events can sit buffered inside the hub's `window.__zedHubQueue` array. Calling `watch` in a loop with a `--timeout` flag (which `watch` ignores because `watch` blocks until an event pops) both swallows fresh completions and can hang or drop notifications.
-   - **Correct clean-rearm sequence (every time before starting `watch`):**
+1. **NEVER run `drain >/dev/null` before normal `watch` re-arms — and ALWAYS reconcile idle tabs on `watch` startup:**
+   - **Three real failure modes fixed:**
+     1. **Silent event loss on `drain >/dev/null`:** Calling `drain >/dev/null` every time `watch` is re-armed silently discards `complete` / `download_ready` events from other tabs that arrived in `hubQueue` while `watch` was exited (e.g. a tab hitting a VM timeout and saying `"Reply 'continue' to spin up a fresh VM..."` while you were harvesting another tab's `.zip`). **Rule:** NEVER call `drain` on normal re-arms! Reserve `drain` strictly for cold-restart backlog recovery, ALWAYS inspect/print the drained events (never redirect to `/dev/null`), and ALWAYS follow `drain` with `status`.
+     2. **Control-frame false wakeups:** Both the in-page `hubDeliver` and `cmd_watch()` MUST ignore `type === "cmd" | "reply"` and `actionable === false` messages so running `status` or receiving an `auto_approved` log never prematurely exits `watch`.
+     3. **Computer-Use `"Computer Complete"` / VM-timeout blind spot:** Once a Gemini Computer-Use tab stops (`stopBtn: false`, footer shows `"Computer Complete"` or `"check_circle Complete"`), no further DOM mutations fire. Therefore:
+        - In-page `checkDom()` MUST trigger `complete` on **both** `stopBtn` disappearance (`wasRunning -> !running`) **and** newly observed `"Computer Complete"` / `"check_circle Complete"` footer text.
+        - `cmd_watch()` MUST perform a fast (~15 ms, zero-focus) startup `status` reconciliation against a persistent `gemini_bus_acked.json` state file (`stopBtn`, `zipCount`, `lastZip`, `tail`) and wake immediately with `idle_reconcile` if any tab is already `stopBtn: false` with an unacknowledged completion/pause or unharvested `.zip`.
+   - **Correct clean sequences:**
      ```bash
-     # 1. Atomically empty any stale buffered events in the hub queue
+     # Normal re-arm after handling an event (NEVER call drain!):
+     python3 "$BUS" watch
+
+     # Cold-restart backlog recovery ONLY (never redirect drain to /dev/null!):
      python3 "$BUS" drain
-     # 2. Query all worker tabs live over BroadcastChannel (zero focus grab)
      python3 "$BUS" status
-     # 3. Handle any already-idle / completed / OOM tabs found in `status`, then arm plain `watch`
+     # Handle every idle / completed / OOM / "Reply 'continue'" tab found in status, then:
      python3 "$BUS" watch
      ```
-   - Ensure `drain` clears the exact live queue array bound by the hub (`window.__zedHubQueue` / `window.__zedHubQueueV2`, deduplicated if aliased) via `q.length = 0`.
+   - Ensure `drain` clears the exact live queue array bound by the hub (`window.__zedHubQueue` / `window.__zedHubQueueV2`, deduplicated if aliased) and returns the drained event list for inspection.
 
 2. **Keep-Alive & Post-Restart Recovery Checklist:**
    - **Always restart the background `watch` process** immediately after any agent restart, compaction, or `"restart all agents"` instruction, and after finishing any manual `status` / `prompt` / `download` turn.
