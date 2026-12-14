@@ -528,25 +528,44 @@ unzip -q "$HOME/Downloads/<name>.zip" -d "$SCRATCH"
 rm -f "$HOME/Downloads/<name>.zip"
 ```
 
-### Zero-Focus `<a href>` Download Fallback (No Tab Switch)
+### Zero-Focus Silent Download Interceptor (Primary Method — Never Opens `_blank` Tabs!)
 
-Some Gemini Task responses render downloadable archives as direct `<a href="https://contribution.usercontent.google.com/download?...">` links (or Chrome may throttle automatic background multi-file downloads). Rather than switching tabs and stealing focus, fetch the artifact directly in-page using the authenticated Chrome session (`credentials: 'include'`) and stream base64 back through `eval` on the hub (or via a `fetch_b64` RPC action):
+**Why naive `.click()` on Gemini download buttons/links steals window focus on Linux:**
+Even with *"Show downloads when they're done"* disabled in `chrome://settings/downloads`, clicking Gemini's download chips still raises Chrome to the top of the window stack because:
+1. Direct download links have `target="_blank"` (`<a data-test-id="download-button" target="_blank" download="...zip" href="https://contribution.usercontent.google.com/download?...">`).
+2. `<button aria-label="Download ...">` chips invoke **`window.open(url, '_blank')`** (or click a synthetic `<a target="_blank">`) inside Angular's click handler.
+3. Opening **any** new `_blank` tab triggers Chromium's `BrowserWindow::Show()` / X11 `_NET_ACTIVE_WINDOW` window activation **before** `Content-Disposition: attachment` converts the navigation into a download and closes the transient tab.
+
+**Permanent zero-focus fix:** `https://contribution.usercontent.google.com/download?...` serves `200 OK` with `type: "cors"` to in-page `fetch(url, { credentials: "include" })` from `https://gemini.google.com`. Therefore, **NEVER let Chrome open a `_blank` tab or invoke Chrome's Download Manager**:
+
+- **For `<a href="...">` download chips:** Do **not** call `el.click()`. Directly run `fetch(el.href, { credentials: "include" })` in-page.
+- **For `<button>` download chips:** Monkey-patch `window.open`, `HTMLAnchorElement.prototype.click`, and `URL.createObjectURL` inside each worker tab (preserving originals once across reinstalls). When programmatically triggering a `<button>` chip, enable a short-lived capture guard that intercepts and cancels `window.open(url, ...)` / synthetic `a.click()` for `contribution.usercontent.google.com/download` or `blob:` URLs, captures the URL (or `Blob`), and fetches the raw `Uint8Array` directly in-page via `fetch(url, { credentials: "include" })`.
+- **Transfer over `BroadcastChannel` (structured clone):** Send the `Uint8Array` directly from the worker tab to the `u0` hub tab's in-memory `Map`, then stream base64 chunks (e.g., 512 KiB per `eval`) out of `u0` straight to `/tmp/<name>.zip` and delete the cache entry. This produces **zero `_blank` tabs, zero Chrome Download Manager activity, zero `~/Downloads` clutter, and zero OS focus stealing**.
 
 ```javascript
-// Evaluate in-page when `href` is a contribution.usercontent.google.com/download URL
-(async (href) => {
-  const r = await fetch(href, { credentials: 'include' });
-  if (!r.ok) return JSON.stringify({ ok: false, status: r.status });
-  const buf = new Uint8Array(await r.arrayBuffer());
-  let bin = '';
-  for (let i = 0; i < buf.length; i += 0x8000) {
-    bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+// Core interceptor installed once per worker tab:
+if (!window.__zedOrigOpen) window.__zedOrigOpen = window.open.bind(window);
+if (!window.__zedOrigAnchorClick) window.__zedOrigAnchorClick = HTMLAnchorElement.prototype.click;
+
+window.open = function(url, target, features) {
+  if (captureActiveCount > 0 && /contribution\.usercontent\.google\.com\/download|^blob:/i.test(String(url || ''))) {
+    deliverCapturedUrl(String(url), 'window.open');
+    return null; // Blocks transient _blank tab -> prevents BrowserWindow::Show() focus raise!
   }
-  return JSON.stringify({ ok: true, bytes: buf.length, b64: btoa(bin) });
-})(HREF)
+  return window.__zedOrigOpen(url, target, features);
+};
+
+HTMLAnchorElement.prototype.click = function() {
+  const href = this.getAttribute('href') || this.href || '';
+  if (captureActiveCount > 0 && (/contribution\.usercontent\.google\.com\/download|^blob:/i.test(href) || this.hasAttribute('download'))) {
+    deliverCapturedUrl(href, 'anchor.click');
+    return;
+  }
+  return window.__zedOrigAnchorClick.apply(this, arguments);
+};
 ```
 
-Decode the returned `b64` directly to a `/tmp/<name>.zip` scratch file, verify with `unzip -t`, unpack, and remove the temp zip.
+Verify every fetched `/tmp/<name>.zip` with `unzip -t`, unpack into a dedicated `/tmp/...` directory, and delete the temporary `.zip` immediately afterward. (Only fall back to clicking into `~/Downloads` if an unusual artifact blocks CORS `fetch`; in that fallback, always delete the `.zip` from `~/Downloads` immediately after unpacking.)
 
 ### Auto-Dismissing Periodic `"Try a short break"` Modals
 
