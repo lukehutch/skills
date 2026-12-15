@@ -285,6 +285,10 @@ Package the results into a single downloadable `.zip` file (`<name>-fixes.zip`) 
 3. `AUDIT_REPORT.md` — base commit hash, and for each bug: exact file/symbol, root cause,
    concrete failure input & wrong output, fix summary, regression test name, and exact
    verification commands with pass counts.
+
+Work autonomously end-to-end without stopping to ask for confirmation about whether to
+continue; do not pause between phases — keep working until every fix, verification check,
+and the downloadable `.zip` artifact are completely finished.
 ```
 
 ### Template B: New Feature Implementation (Public Repo or Attached Tarball/Spec)
@@ -300,6 +304,20 @@ Package the finished work into a downloadable `.zip` file (`<feature>.zip`) cont
 1. `<feature>.patch` (`git diff` against base commit, including new files via `git diff --cached` or `git format-patch`).
 2. `files/` (all modified and newly created files).
 3. `IMPLEMENTATION_REPORT.md` (design decisions, file inventory, test matrix, and verification command outputs).
+
+Work autonomously end-to-end without stopping to ask for confirmation about whether to
+continue; do not pause between phases — keep working until the implementation, all
+verification checks, and the downloadable `.zip` artifact are completely finished.
+```
+
+### Mandatory Autonomous-Completion Clause (Never Pause to Ask "Continue?")
+
+Gemini web Task mode frequently pauses mid-task after completing an audit or partial patch to summarize its progress and ask *"Would you like me to continue?"* or *"Reply `continue` to finish..."*. **Every prompt and follow-up sent to a Gemini browser session MUST explicitly instruct the model not to stop to ask for confirmation about whether to continue until it has completely finished the assigned task** (all edits, verification gates, coverage, and `.zip` packaging with a clickable Download link). Include wording such as:
+
+```text
+Do NOT stop to ask for confirmation about whether to continue between phases. Keep working
+autonomously until you have completed the entire assigned task, passed every verification
+gate, and presented the final downloadable `.zip` artifact.
 ```
 
 ### Reusing Warm VM Sessions (`git pull` Latest `main`)
