@@ -453,7 +453,35 @@ PY
 **Trade-offs & important notes:**
 - **Zero polling, works for both Pattern A and Pattern B:** Neither the hub nor any tab polls the DOM; all detection is pushed directly by Chrome's native W3C `MutationObserver` over `BroadcastChannel`.
 - **Single-session command serialization (Pattern B):** While the background loop is awaiting `window.__zedHubPopOrWait(20000)`, `gemini-pool` is busy on `watcher-hub` (or `u0`). When an actionable event wakes you up, the loop exits and frees `gemini-pool` to download artifacts / send follow-ups, after which you re-arm the loop. (To interact with a tab manually before an event fires, stop the watcher task first, run your commands, then re-arm.)
-- **Tab reload caveat:** Reloading a Gemini tab (e.g. to clear Gemini's UI slowdown) destroys that tab's in-page `MutationObserver`; re-inject the observer snippet on that tab right after reloading. (Keeping the hub on `/robots.txt` ensures the hub itself never slows down or reloads.)
+- **Tab reload & automatic re-injection:** Reloading a Gemini tab (e.g. to clear a frozen SSE stream or UI slowdown) destroys that tab's in-page `MutationObserver` and `BroadcastChannel` listener. **Always auto-re-inject the mutation worker whenever needed:**
+  - In `ab_eval()`: catch CDP reload errors (`Inspected target navigated or closed`, `Execution context was destroyed`, `Target closed`, or `__zedHubPopOrWait is not a function` / `__zedCmd is not a function`), automatically run `cmd_install(new_only=True)` to re-inject the hub and any reloaded background tabs, and retry once.
+  - In `cmd_rpc("*", ...)`: whenever a broadcast `status` returns `partial: true` (fewer replies than discovered `/u/<K>/` worker tabs), automatically run `cmd_install(new_only=True)` so only missing/reloaded tabs are re-injected (leaving still-live tabs untouched) and retry once.
+
+### Scaling from `8` to `8 × N` Tabs (`N = 2..4`), Dynamic Auto-Discovery & `Task` Mode Auto-Select
+
+All Google accounts logged into one Chrome profile share the single origin `https://gemini.google.com`, differentiated by Google's multi-account session index `/u/<K>/` (assigned automatically by Google in the order each account was signed into Chrome — e.g. `/u/0/`, `/u/1/`, `/u/2/`, `/u/3/`, `/u/4/`, `/u/6/`, `/u/7/`, `/u/8/`). Because every `/u/<K>/` tab shares the same origin, all `8 × N` tabs natively share the same `BroadcastChannel("zed-gemini-pool-bus")`.
+
+1. **Opening `N` concurrent worker tabs per account (`N = 2..4`):**
+   For each logged-in worker account `K ∈ {0, 1, 2, 3, 4, 6, 7, 8}`, open `N - 1` additional Chrome tabs pointing to:
+   - `https://gemini.google.com/u/0/app`
+   - `https://gemini.google.com/u/1/app`
+   - `https://gemini.google.com/u/2/app`
+   - `https://gemini.google.com/u/3/app`
+   - `https://gemini.google.com/u/4/app`
+   - `https://gemini.google.com/u/6/app`
+   - `https://gemini.google.com/u/7/app`
+   - `https://gemini.google.com/u/8/app`
+   *(Each tab opens a fresh chat logged into account `K`. Start with `N = 2` [16 tabs] or `N = 3` [24 tabs] to stay comfortably inside per-account concurrent VM limits, and refresh any existing tab whose SSE stream stalls.)*
+
+2. **Strict `/u/<K>/` auto-discovery & personal-tab safety (`discover` / `install [--new-only]`):**
+   - Discover tabs via read-only `agent-browser --session gemini-pool tab list --json` (zero tab switching, zero focus grab) and **strictly require `gemini.google.com/u/<K>/`** in the URL — explicitly excluding bare `https://gemini.google.com/app/...` URLs (which may belong to the user's personal chats!) and `robots.txt`.
+   - Preserve existing stable worker names (`u0`..`u8`) by persisting CDP `targetId -> name` mappings in `gemini_bus_roster.json`, and deterministically name additional tabs on account `K` as `u<K>_2`, `u<K>_3`, …, `u<K>_N`.
+   - Dynamically set `window.__zedExpectedTabs = <discovered_count>` on the hub tab (`u0`) so `window.__zedCmd("*", "status", ...)` resolves immediately once all `8 × N` workers reply (never hardcode `8`).
+   - Run a **single one-time `install --new-only` pass** across only newly opened or reloaded tabs (leaving already-live tabs untouched and parking permanently back on `u0`), after which every `status`, `prompt`, silent `fetch`/`save`, auto-`Allow`, `"Try a short break"` dismiss, and `watch` runs over `BroadcastChannel` with **zero tab switching and zero focus stealing**.
+
+3. **Automatic `Task` toggle on fresh `/u/<K>/app` chats:**
+   - Brand-new `https://gemini.google.com/u/<K>/app` tabs default to `Chat` mode rather than Computer-Use `Task` mode.
+   - Inside `submitPrompt(text)`, before filling the editor and clicking `Send`, call `ensureTaskMode()`: find any visible enabled `Task` mode button/tab/radio (`txt === "Task"` or `aria-label === "Task"`), click it if not already selected, wait ~550 ms for the composer to settle, and then fill & send. (On existing Task threads where no `Chat`/`Task` switcher is shown, `ensureTaskMode()` is a clean no-op.)
 
 ### Hub Queue Drain Bugfix & Keep-Alive / Post-Restart Protocol
 
