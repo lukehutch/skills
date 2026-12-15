@@ -334,6 +334,8 @@ First discard edits from the completed task and sync to the latest `origin/main`
 
 ### Submitting & Capturing Diagnostics
 
+> **CRITICAL — Never use unquoted `<<EOF` heredocs when writing prompt files!** An unquoted `cat <<EOF` causes `bash` to execute every backtick-quoted `` `command` `` / `` `filename` `` inside the prompt and replace it with empty text (producing broken prompts like `EXCLUDING , , and` or `Package  with , , and`). Always write prompt files with **single-quoted `<<'EOF'`** (concatenating common footer text with a separate `cat >> ... <<'EOF'`) or with Python `pathlib.Path.write_text(...)`, and guard `prompt` submission against telltale empty-slot substrings (`", , "`, `"Package  with"`, `"EXCLUDING ,"`, `" () "`).
+
 Clear logs before clicking **Send message** so any failure is isolated to the current run:
 
 ```bash
