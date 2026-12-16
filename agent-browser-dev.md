@@ -270,7 +270,20 @@ Wait until **both** the attachment chip appears in the snapshot **and** `POST ..
 
 ## 5. Prompting for Bug Audits, Fixes, and New Features
 
-Remote tasks succeed or fail largely on how cleanly the prompt specifies **scope, verification bar, and deliverable format**. Always request a single self-contained `.zip` archive with a `git apply`-ready patch so local verification is fast and auditable.
+Remote tasks succeed or fail largely on how cleanly the prompt specifies **fresh-tree sync, scope, verification bar, and deliverable format**. Always request a single self-contained `.zip` archive with a `git apply`-ready patch so local verification is fast and auditable.
+
+### Mandatory Step 0 — Fresh `origin/main` Sync on Every New Task (Never Work on a Stale Tree)
+
+Persisted Gemini Task sandboxes often retain a repository checkout from the previous round in that same chat tab. **Every new-task prompt MUST put this Step 0 at the very top of the instructions (before reading or editing any file):**
+
+```text
+STEP 0 (MANDATORY BEFORE ANY WORK): Inside the repository (or fresh clone if absent),
+run `git fetch origin && git checkout -B <task-branch> origin/main` and verify
+`git rev-parse HEAD` includes commit `<LATEST_MAIN_SHA>` (latest `origin/main`).
+Do NOT read, audit, or edit a potentially stale tree from a previous round!
+```
+
+And at the end of verification, run the **post-test rebase-until-clean loop** (`git fetch origin && git rebase origin/main`; if anything moved or conflicted, re-run all tests and benchmarks on the rebased tree before packaging).
 
 ### Template A: Bug Audit & Verified Patch Package (Public Repo)
 
