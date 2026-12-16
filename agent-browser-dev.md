@@ -283,6 +283,17 @@ run `git fetch origin && git checkout -B <task-branch> origin/main` and verify
 Do NOT read, audit, or edit a potentially stale tree from a previous round!
 ```
 
+### Mandatory `.zed` Auto-Formatting Rule (Never Hand-Wrap 110-Col Lines)
+
+Every worker prompt touching `.zed` files **MUST** explicitly instruct the agent how to invoke the canonical `zedc` formatter so agents never waste turns manually wrapping lines to 110 columns or hand-formatting `.zed` code:
+
+```text
+FORMATTER RULE: NEVER manually wrap lines exceeding 110 columns or hand-format `.zed` files!
+Always run the built-in canonical formatter in-place (ONE file per call):
+  ./build/cargo/release/zedc fmt <path/to/file.zed>
+(or `zedc fmt <file.zed>`), then verify zero drift with `zedc fmt --check <path/to/file.zed>`.
+```
+
 And at the end of verification, run the **post-test rebase-until-clean loop** (`git fetch origin && git rebase origin/main`; if anything moved or conflicted, re-run all tests and benchmarks on the rebased tree before packaging).
 
 ### Template A: Bug Audit & Verified Patch Package (Public Repo)
