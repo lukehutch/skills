@@ -45,6 +45,7 @@ Instead, attach directly over Chrome DevTools Protocol (CDP) to your **existing,
      ls -la ~/.config/google-chrome/DevToolsActivePort
      ```
 3. When `agent-browser --auto-connect` connects for the first time, Chrome pops up an interactive permission dialog on the desktop. Click **Allow** within 20 seconds (`--auto-connect` waits up to 20s for approval).
+   - **CRITICAL — NEVER run `agent-browser --auto-connect` or bare `agent-browser` without `--session <SESSION>` once a pool session is already attached!** Running `--auto-connect` later probes *other* Chrome browser windows and triggers unsolicited `"Allow remote debugging?"` dialogs in unrelated windows. Always use `agent-browser --session <SESSION> ...` (e.g., `agent-browser --session gemini-pool tab list --json`) exclusively.
 4. **MANDATORY First-Time Download Focus-Stealing Fix (Tell the User on First Use):** When you first set up this skill with a user, explicitly instruct them to open:
    ```text
    chrome://settings/downloads
