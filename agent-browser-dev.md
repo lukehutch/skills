@@ -685,25 +685,35 @@ function dismissBreakModal() {
 
 **Never apply an unverified remote patch blindly, and never waste serial local CPU re-running tests/benchmarks that were already freshly verified on recent `origin/main`.**
 
-### A. Mandatory Pre- & Post-Verification Rebase Protocol (Inside Every Worker Prompt)
+### A. Mandatory Pre- & Post-Verification Rebase-Until-Clean Loop (Inside Every Worker Prompt)
 
-Every worker prompt MUST require the remote tab to:
-1. **Rebase onto latest `origin/main` BEFORE running its final test, coverage, and benchmark suite:**
+Every worker prompt MUST require the remote tab to run this exact convergence loop:
+1. **Rebase onto latest `origin/main` before running final verification:**
    ```bash
    git fetch origin && git rebase origin/main
    ```
-2. **Run the full mandatory verification & hardware-PMU benchmark gate** (`fmt`, linters, doc checks, unit/integration/doc tests, consolidated `--all-features` `llvm-cov >= 95.0%` R/F/L, 4-way differential parity, and `ZED_BENCH_REQUIRE_PMU=1` hardware-PMU `1x -> 8x` scaling + negative controls).
-3. **Check whether `origin/main` moved while tests/benchmarks ran:**
+2. **Run the full mandatory verification, coverage & hardware-PMU benchmark gate** (`fmt`, linters, doc checks, unit/integration/doc tests, consolidated `--all-features` `llvm-cov >= 95.0%` R/F/L, 4-way differential parity, and `ZED_BENCH_REQUIRE_PMU=1` hardware-PMU `1x -> 8x` scaling + negative controls) until everything passes.
+3. **AFTER all tests, coverage, and benchmarks pass, check `origin/main` again and loop until conflict-free:**
    ```bash
-   git fetch origin
-   if [ "$(git merge-base HEAD origin/main)" != "$(git rev-parse origin/main)" ]; then
+   while true; do
+     git fetch origin
+     CUR_BASE="$(git merge-base HEAD origin/main)"
+     HEAD_MAIN="$(git rev-parse origin/main)"
+     if [ "$CUR_BASE" = "$HEAD_MAIN" ]; then
+       break
+     fi
+     # Inspect incoming changes on origin/main since our base before rebasing
+     INCOMING="$(git diff --name-only "$CUR_BASE".."$HEAD_MAIN")"
      git rebase origin/main
-     # Re-run affected verification & benchmark checks cleanly on the new base
-   fi
+     # If rebasing hit ANY merge conflict OR incoming commits on origin/main touched
+     # potentially-colliding/overlapping subsystems, re-run ALL tests, coverage, and
+     # hardware-PMU benchmarks cleanly on the rebased tree, then repeat the loop until
+     # there are zero conflicts/potentially-colliding changes and all gates pass!
+   done
    BASE_COMMIT="$(git rev-parse origin/main)"
    echo "BASE_COMMIT=$BASE_COMMIT"
    ```
-4. **Package exact provenance in the `.zip`:** `BASE_COMMIT.txt` (exact commit SHA last rebased on), unified `git diff "$BASE_COMMIT"..HEAD`, `REPORT.md`, verbatim `cov_summary.txt`, and verbatim `verification_logs.txt`.
+4. **Package exact provenance in the `.zip`:** `BASE_COMMIT.txt` (exact commit SHA last rebased on), unified `git diff "$BASE_COMMIT"..HEAD` (verified forward + reverse `git apply --check` on a clean detached worktree at `BASE_COMMIT`), `REPORT.md`, verbatim `cov_summary.txt`, and verbatim `verification_logs.txt`.
 
 ### B. Fast Conflict-Free Local Integration (Zero Redundant Re-Runs)
 
