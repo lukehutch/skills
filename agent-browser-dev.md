@@ -670,30 +670,71 @@ function dismissBreakModal() {
 
 ---
 
-## 9. Local Independent Verification & Integration
+## 9. Rebase-Before-Verify Protocol, Parallel Web Verifiers (`refs/verify/*`), & Fast Conflict-Free Merging
 
-**Never apply a remote AI-generated patch directly onto your working branch without independent verification.** Remote sandboxes can have stale base commits, incomplete test runs, false-positive bug reports, or regressions in crates they did not compile.
+**Never apply an unverified remote patch blindly, and never waste serial local CPU re-running tests/benchmarks that were already freshly verified on recent `origin/main`.**
 
-Follow this integration checklist for every downloaded `.zip`:
+### A. Mandatory Pre- & Post-Verification Rebase Protocol (Inside Every Worker Prompt)
 
-1. **Extract into a scratch directory and delete the archive from `~/Downloads` immediately** (so downloaded `.zip` files never pile up in `~/Downloads`, and never extract directly into your repo):
+Every worker prompt MUST require the remote tab to:
+1. **Rebase onto latest `origin/main` BEFORE running its final test, coverage, and benchmark suite:**
+   ```bash
+   git fetch origin && git rebase origin/main
+   ```
+2. **Run the full mandatory verification & hardware-PMU benchmark gate** (`fmt`, linters, doc checks, unit/integration/doc tests, consolidated `--all-features` `llvm-cov >= 95.0%` R/F/L, 4-way differential parity, and `ZED_BENCH_REQUIRE_PMU=1` hardware-PMU `1x -> 8x` scaling + negative controls).
+3. **Check whether `origin/main` moved while tests/benchmarks ran:**
+   ```bash
+   git fetch origin
+   if [ "$(git merge-base HEAD origin/main)" != "$(git rev-parse origin/main)" ]; then
+     git rebase origin/main
+     # Re-run affected verification & benchmark checks cleanly on the new base
+   fi
+   BASE_COMMIT="$(git rev-parse origin/main)"
+   echo "BASE_COMMIT=$BASE_COMMIT"
+   ```
+4. **Package exact provenance in the `.zip`:** `BASE_COMMIT.txt` (exact commit SHA last rebased on), unified `git diff "$BASE_COMMIT"..HEAD`, `REPORT.md`, verbatim `cov_summary.txt`, and verbatim `verification_logs.txt`.
+
+### B. Fast Conflict-Free Local Integration (Zero Redundant Re-Runs)
+
+1. **Extract into `/tmp/...` and delete the `.zip` immediately** (never let archives pile up in `~/Downloads` or `/tmp`):
    ```bash
    SCRATCH="$(mktemp -d /tmp/gemini-patch-XXXXXX)"
-   unzip "$HOME/Downloads/<name>.zip" -d "$SCRATCH"
-   rm -f "$HOME/Downloads/<name>.zip"
+   unzip -q "$ZIP_PATH" -d "$SCRATCH"
+   rm -f "$ZIP_PATH"
    ```
-2. **Read `AUDIT_REPORT.md` / `IMPLEMENTATION_REPORT.md` and inspect every hunk of `<name>.patch`** against actual local source files and design docs. Reject false positives, speculative refactors, or fixes that violate project invariants.
-3. **Test application in an isolated worktree or branch:**
+2. **Independently inspect `REPORT.md`, `cov_summary.txt`, `verification_logs.txt`, and every hunk of `<name>.patch`** against actual source files and specs (reject false positives, missing negative controls, weakened ceilings, or `< 95.0%` coverage).
+3. **Apply onto the EXACT `BASE_COMMIT` the worker last rebased on** (which may equal current `main`, or be a few commits behind if other waves landed):
    ```bash
-   git -C /path/to/repo worktree add "$SCRATCH/wt" HEAD
-   git -C "$SCRATCH/wt" apply --check "$SCRATCH/<name>.patch"
-   git -C "$SCRATCH/wt" apply "$SCRATCH/<name>.patch"
+   git -C /path/to/repo worktree add -B <branch> /tmp/wt-<name> "$BASE_COMMIT"
+   git -C /tmp/wt-<name> apply --check "$SCRATCH/<name>.patch"
+   git -C /tmp/wt-<name> apply "$SCRATCH/<name>.patch"
+   git -C /tmp/wt-<name> add -A && git -C /tmp/wt-<name> commit -m "..."
    ```
-4. **Verify negative controls:** Confirm each new regression test actually **fails** before the fix and **passes** after the fix (a test that passes without the fix proves nothing).
-5. **Run the full local verification suite** across the whole workspace (not just the single crate the remote sandbox checked): formatting, full unit + integration + doc tests, linters (`clippy --all-targets --all-features -D warnings`), coverage, and benchmarks as applicable.
-6. **Cherry-pick / port only verified fixes** into your main workspace, commit cleanly, and **clean up everything**:
+4. **Fast-path merge when conflict-free:**
+   - Merge into `main` (`git merge --no-ff <branch>`).
+   - **If the merge succeeds with ZERO conflicts** and the worker's verbatim logs already prove all tests, `llvm-cov >= 95.0%` R/F/L, and hardware-PMU benchmarks passed cleanly on that recent `BASE_COMMIT`: **do NOT redundantly re-run the entire test/coverage/benchmark suite locally!** Only run tiny local-only tool checks if the worker VM lacked an optional host binary (e.g., `lean --trust=0`, `wat2wasm`/`wasmtime`, `mlir-opt`, `llvm-mc`) and the patch actually touched code governed by that tool. Push `main` and clean up immediately.
+   - **If there ARE merge conflicts** (or the branch was authored/edited locally): resolve conflicts cleanly, then offload verification to the **Parallel Web Verifier Pool** below instead of queueing serially on local CPU.
+
+### C. Parallel Web Merge-Gate Verifier Pool (`refs/verify/<name>`)
+
+Because each Gemini Ultra VM includes full `cargo-llvm-cov` and live hardware PMU counters (`ZED_BENCH_REQUIRE_PMU=1`), dedicate a subset of web tabs (e.g., 4–6 tabs in a 16–24 tab pool) as **Parallel Independent Merge-Gate Verifiers** whenever locally authored branches, conflict-resolved merges, or cross-verification gates need full testing, `llvm-cov`, and hardware-PMU benchmarking in parallel:
+
+1. **Push the staged commit to a non-CI custom Git ref namespace (`refs/verify/<name>`):**
    ```bash
-   git -C /path/to/repo worktree remove --force "$SCRATCH/wt"
+   git -C /tmp/wt-<name> push origin HEAD:refs/verify/<name>
+   ```
+   - Pushing to `refs/verify/*` (rather than `refs/heads/*`) triggers **zero GitHub Actions CI runs** (`on: push` only fires on `refs/heads/*` and `refs/tags/*`) and keeps the repo's branch list 100% clean.
+2. **Dispatch an idle Gemini Ultra Verifier tab over `BroadcastChannel`** instructing it to:
+   ```bash
+   git fetch origin refs/verify/<name> && git checkout --detach FETCH_HEAD
+   ```
+   run all mandatory static, test, `llvm-cov >= 95.0%` R/F/L, 4-way parity, and `ZED_BENCH_REQUIRE_PMU=1` scaling checks in parallel, and return `verify-<name>-verdict.zip` (`VERDICT.md` + `verification_logs.txt`).
+3. **Merge & delete the temporary remote ref immediately once `VERDICT: PASS` is confirmed:**
+   ```bash
+   git -C /path/to/repo merge --no-ff <branch> && git -C /path/to/repo push origin main
+   git -C /path/to/repo push origin :refs/verify/<name>
+   git -C /path/to/repo worktree remove /tmp/wt-<name>
+   git -C /path/to/repo branch -d <branch>
    rm -rf --one-file-system --preserve-root=all "$SCRATCH"
    ```
 
