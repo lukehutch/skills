@@ -879,9 +879,9 @@ When all work is complete:
 
 Inspecting Gemini Web (`boq_gemini-web-uiserver`) via Chrome DevTools (`agent-browser network requests` + loaded Boq bundle `m=xqG9Nd`) reveals **three root causes** behind every recurring UI stall:
 
-1. **Gemini Web is Angular (`ng-version`), NOT React**: Any DOM/fiber shim searching for `__reactFiber$` / `onStopClick` is a no-op.
-2. **Client-side stream disconnect (`executeGraphqlStream` / `signaler-pa`)**: Live turn updates flow over `https://geminiweb-pa.clients6.google.com/v1/executeGraphqlStream?VER=8` (BrowserChannel v8) and `https://signaler-pa.clients6.google.com/punctual/multi-watch/channel?VER=8`, guarded by a client-side heartbeat timer (`AbortController` when field-15 heartbeat is missed). When many tabs sit in the background, Chrome throttles timers and drops streams **even while Google's backend VM is still running cleanly** — causing false `"An error occurred / Couldn't complete your request / Try again"` overlays.
-3. **Orphaned `candState=[1]` zombie turns**: On reload, Angular hydrates an in-progress turn (`candState == [1]`), flashes the Stop button briefly while attempting to re-subscribe to `signaler-pa`, then flips back to Send (`mic`) when no live push stream attaches — stranding `"Thinking it through..."` with no Stop button.
+1. **Gemini Web is a hybrid Angular host (`ng-version`) + React/Relay/StyleX Islands (`boq-bard-web/islands`)**: The outer shell is Angular (`chat-app-orchestrator`), while chat transcripts run inside React+Relay islands (`ChatTranscript`, `graphqlSubscriptionChatTransport`, `reconcileStreamedTurnRecord`).
+2. **Client-side stream disconnect & self-disabling Resque reconnect (`executeGraphqlStream` / `signaler-pa`)**: Live turn updates flow over `https://geminiweb-pa.clients6.google.com/v1/executeGraphqlStream?VER=8` and `https://signaler-pa.clients6.google.com/punctual/multi-watch/channel?VER=8` (Closure `WebChannelBase`, `forwardChannelRequestTimeoutMs = 20000`). Under background throttling, streams drop **even while Google's backend VM is still running cleanly**, and `BidiResqueRecovery` disables reconnection on any `toolProcessingState` (`MUTATING_TOOL_USED`) or after a single reconnect (`ALREADY_RECONNECTED`) — causing false `"An error occurred / Couldn't complete your request / Try again"` overlays.
+3. **Orphaned `candState=[1]` zombie turns**: On reload, the UI hydrates an in-progress turn (`candState == [1]`), flashes the Stop button briefly while attempting to re-attach, then flips back to Send (`mic`) when watch/resume fails (`resumedTurnIds` and `hasAttachedTrackedConversation` latch permanently) — stranding `"Thinking it through..."` with no Stop button.
 
 ### Why Direct Backend Control From ONE Hub Tab (`u0`) Works Across ALL Accounts
 
@@ -900,16 +900,18 @@ All multi-login accounts `/u/0/`..`/u/K/` share origin `https://gemini.google.co
 
 Prompt submission (`graphqlSubscriptionChatTransportSubscription` on `executeGraphqlStream`) carries a browser-generated Web Attestation (`botguardResponse` from `waa-pa.clients6.google.com`). **Never reverse-engineer, spoof, or bypass `botguardResponse` or CAPTCHAs.**
 
-Instead, combine direct backend control with unmodified Angular prompt submission:
-- **Monitoring, liveness detection, zombie abort (`NkpXw`), and `.zip` downloading (`&authuser=K`)** run **100% directly against the backend from `u0` alone** (`gemini_backend.py`).
-  - Liveness is determined by comparing `(respId, stepCount, lastStep, candState)` across gentle backend polls (200ms per-account pacing, parallel across accounts, ~2s for 40 sessions).
+Instead, combine direct backend control with unmodified composer prompt submission:
+- **Monitoring, liveness detection, zombie abort (`NkpXw`), and `.zip` downloading (`&authuser=K`)** run **100% directly against the backend from ONE single tab (`u0`) alone** (`gemini_backend.py`) — you do **not** need 8 tabs open just to observe, download, or abort across all 8 accounts!
+  - **Fail-closed `/sorry/index` & `u0`-refresh gate (`check_hub_and_sorry_gate()`):** Before scanning, probe `fetch('/u/0/app', { credentials: 'include', redirect: 'manual' })`. If `u0` is mid-reload (`readyState !== 'complete'` or `!WIZ_global_data?.SNlM0e`), wait cleanly up to 15s and retry `ab_eval` on transient `Execution context was destroyed` errors — refreshing `u0` never permanently loses contact once `u0` finishes loading! If the probe returns `type === 'opaqueredirect'` (a `302` to `www.google.com/sorry/index`, which causes normal `fetch()` calls to throw `TypeError: Failed to fetch` due to cross-origin CORS rejection), **immediately halt and emit `hub_blocked_requires_user`** without retrying or bypassing CAPTCHAs!
+  - **Gentle serialized round-robin pacing (never burst `Promise.all`!):** Parallel 8-account `Promise.all` bursts (40 `batchexecute` RPCs in ~1s every 35s) can trip Google's IP-level `/sorry/index` rate limiter. Always pace `hNvQHb` sequentially round-robin across accounts (`--spacing-ms 1200`, `--interval 90`, skipping `DONE_ACKED` tabs on 3 out of 4 cycles) so steady request rate stays `<= 0.8 RPS`.
+  - Liveness is determined by comparing `(respId, stepCount, lastStep, candState)` across gentle backend polls.
   - If `candState == [1]` and `(stepCount, lastStep)` stops changing for `>= 10–12 min` (or `>= 5–6 min` with `stepCount == 0`), abort cleanly via `NkpXw` (`gemini_backend.py abort <target>`) and immediately send `"Continue"` — **zero page refreshes, zero 1-second Stop-button race, zero CAPTCHAs**.
   - If the tab UI shows `"An error occurred / Try again"` while `hNvQHb` shows `candState == [1]` with advancing `stepCount`, **ignore the false UI error** — the backend VM is healthy and running!
-- **Prompt submission** uses Gemini's own real Angular composer (genuine built-in `Waa` attestation):
-  - Either keep existing BroadcastChannel tabs open (zero focus steal via `gemini_bus.py prompt <tab> --file <path>`), **or** reduce Chrome to **just 1 tab per logged-in Google account (e.g., 8 tabs total for `u/0..u/8`)**: each account's single tab only visits a conversation for ~3 seconds (SPA-navigating to `/u/<K>/app/<convId>` or clicking `"New chat"` `/u/<K>/app`) to submit a prompt, confirms the new `respId` landed via `hNvQHb`, and immediately moves on while `u0`'s `gemini_backend.py watch` monitors 32–64+ parallel backend conversations cleanly.
+- **Prompt submission** uses Gemini's own real composer (genuine built-in `Waa` attestation):
+  - **Only 1 tab (`u0`)** is needed to observe, download, and abort across ALL 8 accounts & ALL 40+ conversations; **at most 1 tab per account (8 tabs total, NOT 40)** is needed to submit prompts without reloading across accounts (each account's single tab SPA-navigates to `/u/<K>/app/<convId>` or `/u/<K>/app`, submits via the real composer, confirms the new `respId` via `hNvQHb`, and moves on; technically even a single tab could navigate `/u/<K>/app/...`, though that does a full page load per account switch whereas 1 tab per account stays SPA-only).
 - **Standard direct-backend CLI workflow (`gemini_backend.py`):**
   ```bash
-  # 1. Scan all tracked conversations across all 8 accounts in ~2s (zero tab switches!)
+  # 1. Scan all tracked conversations gently round-robin across all accounts (zero tab switches!)
   python3 "$SCRATCH/gemini_backend.py" scan
 
   # 2. Direct-download a completed deliverable from ANY account (even detached/closed tabs)
@@ -918,8 +920,8 @@ Instead, combine direct backend control with unmodified Angular prompt submissio
   # 3. Cleanly terminate a confirmed zombie turn directly on the server (flips [1] -> [2])
   python3 "$SCRATCH/gemini_backend.py" abort u7_2
 
-  # 4. Run the direct-to-server watcher (wakes on DONE+DL, DONE_WAIT, or ZOMBIE; auto-downloads zips)
-  python3 "$SCRATCH/gemini_backend.py" watch --timeout 1800 --interval 35 --zombie-mins 12 --auto-download-dir /tmp
+  # 4. Run the direct-to-server watcher (wakes on DONE+DL, DONE_WAIT, ZOMBIE, or hub_blocked_requires_user)
+  python3 "$SCRATCH/gemini_backend.py" watch --timeout 1800 --interval 90 --spacing-ms 1200 --zombie-mins 12 --auto-download-dir /tmp
   ```
 - Keep one passive BroadcastChannel modal-dismiss pass (`dismiss-modals`) on live tabs for `"Allow"` / `"Got it"` (`"Time for a break?"`) and `"Don't connect"` (`"Connect these Google apps to Gemini?"`), and automatically re-inject `u0` in-place (`upgrade-hub`, zero tab switch) if `u0` is ever refreshed.
 
