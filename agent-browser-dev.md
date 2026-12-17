@@ -870,3 +870,56 @@ When all work is complete:
 | Spurious `new_zip_unharvested` wakeup after `ack` + `prompt` on long chats | Angular virtual scrolling drops and restores older download chips in the DOM, causing `zipCount` to dip (e.g. `6 -> 5`) and later rebound while `lastZip` is already acknowledged | In `_reconcile_idle_tabs()`, gate `new_zip_unharvested` on `last_zip not in prev_keys` and merge `acked[tab]["zipKeys"]` cumulatively (with `max(zcount, prev["zipCount"])`) so scrolled-off keys are never forgotten |
 | Spurious `tab_idle_or_complete` wakeup when Gemini Neon's Stop button disappears (`stopBtn: false`, `mic` or `arrow_upward` icon shown) while active thinking/tool steps or background subagents are still streaming (`... Applying Batch 1A ... plus Ask a follow-up Neon keyboard_arrow_down mic`, `... Running baseline consolidated llvm-cov ... expand_content plus Neon keyboard_arrow_down arrow_upward`, `... Fixing rt_cast_str_norm test lint and running baseline llvm-cov Gemini said Neon ... Computer Complete`, or `... 5 subagents running thumb_up thumb_down content_copy more_horiz ...`) | Gemini UI bug hides the Stop button during long multi-subagent or follow-up turns (including expanded-composer mode, older Angular tabs where stale `Computer Complete` lingers from the previous turn behind an unpunctuated streaming gerund before `Gemini said`, and interim `N subagents running` messages that render `content_copy more_horiz` below the status note) even though work is actively running | Add `_is_active_without_stop_btn(tail)` in **both** `_reconcile_idle_tabs()` and live `stop-button-disappeared-4s` filtering in `cmd_watch()`: check `\b\d+\s+subagents?\s+running\b|WAITING_FOR_SUBAGENTS` FIRST, then return `False` on true stop markers (`Reply "Continue"`, `turn limit`, `stopped state`, `content_copy more_horiz`), then check `\b[A-Z][a-z]{2,}ing\s+[^.?!]{3,160}\s+Gemini\s+said\b` AHEAD of `Computer Complete` (catching active older-Angular streaming steps without masking finished punctuated summaries), and suppress `tab_idle_or_complete` / `stop-button-disappeared-4s` when no completion/pause marker is present and the tail ends with any capitalized gerund step, imperative tool step (`build <Verb>...`), or unpunctuated expanded-composer step immediately before `expand_content plus Neon keyboard_arrow_down (?:arrow_upward|mic)` (while still letting the 30-min stale watchdog catch true stalls) |
 | Bulk tab reload triggers Google `/sorry/index` CAPTCHA burst or keeps expired `?google_abuse=GOOGLE_ABUSE_EXEMPTION...` query params | Reloading multiple tabs of the same `/u/<K>/` account back-to-back triggers anti-bot throttling, and plain `location.reload()` preserves stale `?google_abuse=` tokens in the URL | In `cmd_reload("all"\|"stale")`, order tabs round-robin across Google accounts (`_interleave_by_account`, placing hub `u0` LAST so each account gets `~40–60s` between reloads while consecutive reloads stagger `5–8s` apart), strip `?google_abuse=` via `open <clean_url>` / `location.href = origin + pathname`, support `--skip-reload <tabs>` for already-manually-refreshed tabs (re-injecting `v15` without double-reloading), and run `_check_active_tab_captcha()` after every reload — halting immediately and reporting the URL if any CAPTCHA appears |
+
+---
+
+## 11. Direct-to-Server Backend Controller (Preferred — Replaces Fragile DOM/SSE Polling & Tab Reloads)
+
+### DevTools Root-Cause Diagnosis: Why the Gemini Web UI Loses Sync & Zombies
+
+Inspecting Gemini Web (`boq_gemini-web-uiserver`) via Chrome DevTools (`agent-browser network requests` + loaded Boq bundle `m=xqG9Nd`) reveals **three root causes** behind every recurring UI stall:
+
+1. **Gemini Web is Angular (`ng-version`), NOT React**: Any DOM/fiber shim searching for `__reactFiber$` / `onStopClick` is a no-op.
+2. **Client-side stream disconnect (`executeGraphqlStream` / `signaler-pa`)**: Live turn updates flow over `https://geminiweb-pa.clients6.google.com/v1/executeGraphqlStream?VER=8` (BrowserChannel v8) and `https://signaler-pa.clients6.google.com/punctual/multi-watch/channel?VER=8`, guarded by a client-side heartbeat timer (`AbortController` when field-15 heartbeat is missed). When many tabs sit in the background, Chrome throttles timers and drops streams **even while Google's backend VM is still running cleanly** — causing false `"An error occurred / Couldn't complete your request / Try again"` overlays.
+3. **Orphaned `candState=[1]` zombie turns**: On reload, Angular hydrates an in-progress turn (`candState == [1]`), flashes the Stop button briefly while attempting to re-subscribe to `signaler-pa`, then flips back to Send (`mic`) when no live push stream attaches — stranding `"Thinking it through..."` with no Stop button.
+
+### Why Direct Backend Control From ONE Hub Tab (`u0`) Works Across ALL Accounts
+
+All multi-login accounts `/u/0/`..`/u/K/` share origin `https://gemini.google.com`. From **a single hub tab (`u0`)** — with **zero tab switching, zero focus stealing, zero page reloads, and zero CAPTCHA bursts** — same-origin `fetch(..., { credentials: "include" })` can execute all four authoritative backend operations across **every** account and **every** conversation (including detached or closed tabs!):
+
+| Operation | Exact Endpoint / RPC | Payload / Parameters | Auth & Scope |
+|---|---|---|---|
+| **1. Per-account XSRF context** | `GET /u/<K>/app` (cached in `window.__zedAcctCtx[K]`; refreshed on 400/401) | Extract `SNlM0e` (`at`), `cfb2h` (`bl`), `FdrFJe` (`f.sid`) in-memory (never log tokens!) | Account `K`'s session cookies (`u/0` reads `window.WIZ_global_data` directly) |
+| **2. Authoritative turn state, live steps, final text & download URLs** | `POST /u/<K>/_/BardChatUi/data/batchexecute?rpcids=hNvQHb` (`/BardFrontendService.ListConversationTurns`) | `["c_<convId>", 1, null, 1, [0], [4], null, 1]` | `cand[8]` = **`[1]`** (running/zombie) vs **`[2]`** (complete); `cand[37][1]` = live thinking steps; `cand[1][0]` = final text; `contribution.usercontent.google.com/download?...` URLs |
+| **3. Direct cross-account `.zip` download** | `GET <dlUrl>&authuser=<K>` (`credentials: "include"`) | Append `&authuser=<K>` to the `contribution.usercontent.google.com/download?...` URL returned by `hNvQHb` | Works across ALL accounts `0..K` from `u0` alone — **zero `_blank` tabs, zero Chrome Download Manager UI, zero focus steal** |
+| **4. Direct backend zombie abort (no Stop-button race, no refresh!)** | `POST /u/<K>/_/BardChatUi/data/batchexecute?rpcids=NkpXw` (`/BardFrontendService.AbortGeneration`) | `[["c_<convId>", "r_<respId>"], [""]]` | Immediately flips wedged/zombie backend turns from `candState=[1]` → `candState=[2]` in one HTTP POST (`200 OK`) |
+| **5. List conversations (even if tabs closed)** | `POST /u/<K>/_/BardChatUi/data/batchexecute?rpcids=MaZiqc` (`/BardFrontendService.ListConversations`) | `[<limit>, null, [0, null, 1]]` | Enumerates `convId`, title, timestamp across accounts |
+| **6. Check account quota** | `POST /u/<K>/_/BardChatUi/data/batchexecute?rpcids=MyzX6c` (`/BardFrontendService.CheckGxuBudget`) | `[]` | Returns backend budget/quota counters |
+
+### Prompt Submission & Single-Tab-Per-Account Architecture (No Anti-Bot Bypass)
+
+Prompt submission (`graphqlSubscriptionChatTransportSubscription` on `executeGraphqlStream`) carries a browser-generated Web Attestation (`botguardResponse` from `waa-pa.clients6.google.com`). **Never reverse-engineer, spoof, or bypass `botguardResponse` or CAPTCHAs.**
+
+Instead, combine direct backend control with unmodified Angular prompt submission:
+- **Monitoring, liveness detection, zombie abort (`NkpXw`), and `.zip` downloading (`&authuser=K`)** run **100% directly against the backend from `u0` alone** (`gemini_backend.py`).
+  - Liveness is determined by comparing `(respId, stepCount, lastStep, candState)` across gentle backend polls (200ms per-account pacing, parallel across accounts, ~2s for 40 sessions).
+  - If `candState == [1]` and `(stepCount, lastStep)` stops changing for `>= 10–12 min` (or `>= 5–6 min` with `stepCount == 0`), abort cleanly via `NkpXw` (`gemini_backend.py abort <target>`) and immediately send `"Continue"` — **zero page refreshes, zero 1-second Stop-button race, zero CAPTCHAs**.
+  - If the tab UI shows `"An error occurred / Try again"` while `hNvQHb` shows `candState == [1]` with advancing `stepCount`, **ignore the false UI error** — the backend VM is healthy and running!
+- **Prompt submission** uses Gemini's own real Angular composer (genuine built-in `Waa` attestation):
+  - Either keep existing BroadcastChannel tabs open (zero focus steal via `gemini_bus.py prompt <tab> --file <path>`), **or** reduce Chrome to **just 1 tab per logged-in Google account (e.g., 8 tabs total for `u/0..u/8`)**: each account's single tab only visits a conversation for ~3 seconds (SPA-navigating to `/u/<K>/app/<convId>` or clicking `"New chat"` `/u/<K>/app`) to submit a prompt, confirms the new `respId` landed via `hNvQHb`, and immediately moves on while `u0`'s `gemini_backend.py watch` monitors 32–64+ parallel backend conversations cleanly.
+- **Standard direct-backend CLI workflow (`gemini_backend.py`):**
+  ```bash
+  # 1. Scan all tracked conversations across all 8 accounts in ~2s (zero tab switches!)
+  python3 "$SCRATCH/gemini_backend.py" scan
+
+  # 2. Direct-download a completed deliverable from ANY account (even detached/closed tabs)
+  python3 "$SCRATCH/gemini_backend.py" download u3_4 /tmp/harvest_u3_4 --ack
+
+  # 3. Cleanly terminate a confirmed zombie turn directly on the server (flips [1] -> [2])
+  python3 "$SCRATCH/gemini_backend.py" abort u7_2
+
+  # 4. Run the direct-to-server watcher (wakes on DONE+DL, DONE_WAIT, or ZOMBIE; auto-downloads zips)
+  python3 "$SCRATCH/gemini_backend.py" watch --timeout 1800 --interval 35 --zombie-mins 12 --auto-download-dir /tmp
+  ```
+- Keep one passive BroadcastChannel modal-dismiss pass (`dismiss-modals`) on live tabs for `"Allow"` / `"Got it"` (`"Time for a break?"`) and `"Don't connect"` (`"Connect these Google apps to Gemini?"`), and automatically re-inject `u0` in-place (`upgrade-hub`, zero tab switch) if `u0` is ever refreshed.
+
