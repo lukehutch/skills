@@ -1200,7 +1200,7 @@ def backend_new_worker(
     """Create a brand-new Task (`FEATURE_MODE_REMY`) worker directly via GraphQL `executeSubscription`
     with zero tab opens, zero DOM clicks, and verified `4 Neon High` effort."""
     if not force:
-        existing_on_acct = [s for s in load_sessions() if int(s.get("acct", -1)) == int(acct)]
+        existing_on_acct = [s for s in load_tracked_conversations() if int(s.get("acct", -1)) == int(acct)]
         if len(existing_on_acct) >= MAX_WORKERS_PER_ACCOUNT:
             raise RuntimeError(
                 f"PER_ACCOUNT_WORKER_LIMIT: u/{acct} already has {len(existing_on_acct)} tracked workers "
