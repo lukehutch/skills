@@ -782,12 +782,17 @@ APPROVAL_TAIL_RE = re.compile(
 )
 
 RESUME_TAIL_RE = re.compile(
-    r"(?:(?:reply|send|say)\s+(?:(?:with\s+)?a\s+(?:\w+\s+){0,2})?(?:\([^)]*\)\s*)?[\*\"']*(?:to\s+)?(?:continue|resume)[\*\"']*"
+    r"(?:(?:reply|send|say)\s+(?:with\s+)?(?:a\s+(?:\w+\s+){0,2})?(?:\([^)]*\)\s*)?[\*\"'`]*(?:to\s+)?(?:continue|resume)[\*\"'`]*"
     r"|(?:from|on)\s+(?:the|this|your)\s+persisted\s+workspace"
     r"|sandbox\s+vm\s+enter(?:ed|ing)\s+a\s+stopped\s+state"
     r"|resume\s+directly\s+from"
     r"|pick\s+up\s+(?:right|immediately|directly)\s+from"
     r"|fresh\s+sandbox\s+session"
+    r"|fresh\s+(?:shell\s+)?vm\s+session"
+    r"|so\s+a\s+fresh\s+(?:shell\s+)?(?:vm|sandbox)"
+    r"|sandbox\s+session\s+pause"
+    r"|report\s+the\s+sandbox\s+status"
+    r"|reply\s+once\s+the\s+sandbox"
     r"|recreated\)\s+and\s+I\s+will"
     r"|(?:package|packaging|deliver|delivering|surface|present|presenting|output)\s+(?:the\s+downloadable\s+)?`?[A-Za-z0-9._-]*\.zip`?\s*(?:\(|\.$|$|archive|containing|in\s+the\s+next\s+turn)"
     r"|into\s+the\s+downloadable\s+`?[A-Za-z0-9._-]*\.zip`?"
@@ -796,16 +801,16 @@ RESUME_TAIL_RE = re.compile(
     r"|`?[A-Za-z0-9._-]+\.zip`?\s+packaging"
     r"|restarting\s+your\s+session\s+to\s+resume"
     r"|final\s+`?\.zip`?\s+packaging"
-    r"|send\s+a\s+(?:short|quick|brief)?\s*follow-?up"
+    r"|(?:send\s+a\s+|with\s+a\s+)?(?:short|quick|brief)\s+follow-?up"
     r"|reply\s+with\s+a\s+(?:short|quick|brief)?\s*(?:prompt|message|reply)"
     r"|wake\s+the\s+sandbox"
-    r"|once\s+the\s+(?:sandbox|environment)\s+(?:is\s+back|resets)"
+    r"|once\s+the\s+(?:sandbox(?:\s+vm)?|u?vm|environment|session)\s+(?:is\s+back|resets|restarts|recovers)"
     r"|recreat(?:e|ed|ing)\s+(?:the\s+|your\s+)?(?:sandbox|u?vm|session\s+environment)"
-    r"|rebooting\s+your\s+(?:workspace|terminal)\s+environment"
+    r"|rebooting\s+your\s+(?:workspace|terminal|sandbox)\s+environment"
     r"|in\s+a\s+new\s+run\s+or\s+reply"
     r"|waking\s+your\s+environment"
     r"|spotting\s+system\s+storage\s+limits\s+to\s+reset"
-    r"|sandbox\s+infrastructure\s+failure"
+    r"|sandbox\s+infrastructure\s+(?:failure|stop|error|reset)"
     r"|valid\s+sandbox\s+alternatives"
     r"|(?:output|produce)\s+the\s+clickable\s+`?[A-Za-z0-9._-]+\.zip`?"
     r"|(?:zip|package|bundle)\s+`?BASE_COMMIT\.txt`?"
@@ -1612,14 +1617,10 @@ def cmd_watch(args: argparse.Namespace) -> None:
         auto_approved_log = []
         used_nav_accts: set[int] = set()
         if approvals and (args.auto_approve or args.auto_resume):
-            picked_ap = []
-            for r in approvals:
-                if r["acct"] not in used_nav_accts:
-                    picked_ap.append(r)
-                    used_nav_accts.add(r["acct"])
-            if not picked_ap:
-                picked_ap = approvals[:2]
-            approved = backend_approve_batch(picked_ap, stagger_s=2.0, return_home=True, model=args.model, effort=args.effort)
+            picked_ap = approvals[:16]
+            for r in picked_ap:
+                used_nav_accts.add(r["acct"])
+            approved = backend_approve_batch(picked_ap, stagger_s=1.5, return_home=True, model=args.model, effort=args.effort)
             auto_approved_log = approved
             print(f"BACKEND_AUTO_APPROVED cycle={cycle} count={len(approved)} pending={len(approvals)-len(picked_ap)} results={json.dumps(approved)}", file=sys.stderr, flush=True)
             if any(x.get("blocked") for x in approved):
@@ -1630,21 +1631,16 @@ def cmd_watch(args: argparse.Namespace) -> None:
         pending_same_acct_resumes = 0
         auto_resumed_log = []
         if resumes and args.auto_resume:
-            # Spread immediately across ALL distinct accounts (1 per account per pass, up to 8 accounts),
-            # prioritizing oldest-waiting workers first so no worker ever sits idle on RESUME.
+            # Spread across ALL accounts (backend_prompt_batch round-robin interleaves by account and
+            # enforces per-account cooldown), prioritizing oldest-waiting workers up to 16 per cycle.
             resumes.sort(key=lambda r: (-int(r.get("ageSecs") or 0), r["acct"], r["name"]))
-            picked_rs = []
-            for r in resumes:
-                if r["acct"] not in used_nav_accts:
-                    picked_rs.append(r)
-                    used_nav_accts.add(r["acct"])
-            if not picked_rs:
-                # All remaining DONE_RESUME workers are on accounts already touched; still resume 1 gently.
-                picked_rs = resumes[:1]
+            picked_rs = resumes[:16]
+            for r in picked_rs:
+                used_nav_accts.add(r["acct"])
             pending_same_acct_resumes = max(0, len(resumes) - len(picked_rs))
             resumed = backend_prompt_batch(
                 [(r, DEFAULT_CONTINUE_PROMPT) for r in picked_rs],
-                stagger_s=2.0,
+                stagger_s=1.5,
                 return_home=True,
                 model=args.model,
                 effort=args.effort,
