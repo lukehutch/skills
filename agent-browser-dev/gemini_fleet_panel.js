@@ -121,6 +121,36 @@
   const DENY_CTX_RE =
     /connect these google apps|google workspace|google drive|gmail|calendar|keep|tasks|youtube/i;
 
+  const PROJECT_HEADER_RE = /^\s*#\s*Project:\s*([A-Za-z0-9][A-Za-z0-9._-]{0,31})\b/i;
+
+  function extractProjectFromText(text) {
+    if (!text) return null;
+    const lines = String(text).split(/\r?\n/).slice(0, 5);
+    for (const line of lines) {
+      const s = line.trim();
+      if (!s) continue;
+      const m = s.match(PROJECT_HEADER_RE);
+      return m ? m[1] : null;
+    }
+    return null;
+  }
+
+  function slotKeyFor(acct, convId, name) {
+    const cid = convId ? String(convId).replace(/^c_/, '') : '';
+    return cid ? `${Number(acct)}:${cid}` : `${Number(acct)}:free:${String(name || 'slot')}`;
+  }
+
+  function projectBadgeStyle(proj) {
+    let h = 0;
+    const s = String(proj || '');
+    for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360;
+    return {
+      background: `hsl(${h}, 48%, 17%)`,
+      color: `hsl(${h}, 85%, 78%)`,
+      borderColor: `hsl(${h}, 55%, 36%)`,
+    };
+  }
+
   function el(tag, props, ...children) {
     const node = document.createElement(tag);
     if (props) {
@@ -218,6 +248,7 @@
       paused: false,
       filterKind: 'ALL',
       filterAcct: 'ALL',
+      filterProj: 'ALL',
       search: '',
       logCollapsed: false,
     },
@@ -272,8 +303,9 @@
       for (const [k, s] of Object.entries(state.sessions)) {
         slimSessions[k] = {
           acct: s.acct,
-          convId: s.convId,
+          convId: s.convId || null,
           name: s.name,
+          project: s.convId ? (s.project || null) : null,
           title: s.title,
           kind: s.kind,
           candState: s.candState,
@@ -337,8 +369,8 @@
   }
 
   function isReadyToRetire(s) {
-    // Only retire once worker reached Done+DL (or already-downloaded IDLE)
-    return s.kind === 'DONE+DL' || s.kind === 'IDLE';
+    // Only retire once worker reached FREE / Done+DL / already-downloaded IDLE
+    return s.kind === 'FREE' || s.kind === 'DONE+DL' || s.kind === 'IDLE';
   }
 
   // Reconciles tracked sessions for `acct` against `targetWorkers`:
@@ -457,10 +489,42 @@
       }
     }
 
-    // Case 3: Provision a brand-new Gemini session on u/<acct> & harvest its newly assigned convId
+    // Case 3: Add a clean unnamed FREE worker slot immediately (ready for any agy instance to claim & launch a # Project session)
+    const existingNames = new Set(acctSessions(acct).map((s) => s.name));
+    let idx = 2;
+    let label = `u${acct}`;
+    while (existingNames.has(label)) {
+      label = `u${acct}_${idx}`;
+      idx++;
+    }
+    const freeKey = slotKeyFor(acct, null, label);
+    const nowSec = Math.floor(Date.now() / 1000);
+    state.sessions[freeKey] = {
+      acct,
+      convId: null,
+      name: label,
+      project: null,
+      title: '',
+      kind: 'FREE',
+      candState: null,
+      respId: null,
+      stepCount: 0,
+      lastStep: '',
+      steps: [],
+      respTail: '',
+      respFull: '',
+      dlUrls: [],
+      zipNames: [],
+      tsSec: nowSec,
+      lastChangeTs: nowSec,
+      firstSeenTs: nowSec,
+      lastPollTs: nowSec,
+      ackedRespId: null,
+      draining: false,
+    };
     persistState();
-    addLog('info', `Provisioning new worker on u/${acct} (target ${a.targetWorkers})…`);
-    enqueueAction({ type: 'PROVISION_WORKER', acct }, true);
+    addLog('ok', `Added unnamed free worker slot ${label} on u/${acct} (target ${a.targetWorkers}).`);
+    try { syncCh?.postMessage({ type: 'WORKER_RELEASED', acct, name: label, oldConvId: null }); } catch (_) {}
     renderAll();
   }
 
@@ -890,6 +954,9 @@
     const cand = t?.[3]?.[0]?.[0];
     const respId = t?.[0]?.[1] || null;
     const candState = cand?.[8] || null;
+    const promptHead = String(t?.[2]?.[0]?.[0] || '').slice(0, 160);
+    const detectedProj = extractProjectFromText(promptHead);
+    if (detectedProj && !sess.project) sess.project = detectedProj;
     const respText = String(cand?.[1]?.[0] || '');
     const rawSteps = Array.isArray(cand?.[37]?.[1]) ? cand[37][1] : [];
     const steps = rawSteps.map((st, idx) => ({
@@ -926,13 +993,19 @@
 
     let kind = 'UNKNOWN';
     if (candState && candState[0] === 2) {
+      sess._unknownStreak = 0;
       if (hasDl && !isAcked) kind = 'DONE+DL';
       else if (wantsApproval) kind = 'APPROVAL';
       else if (wantsResume) kind = 'RESUME';
       else kind = 'IDLE';
     } else if (candState && candState[0] === 1) {
+      sess._unknownStreak = 0;
       const thresh = (stepCount === 0 ? state.settings.zeroStepZombieMins : state.settings.zombieMins) * 60;
       kind = silentSecs >= thresh ? 'ZOMBIE' : 'WORKING';
+    } else {
+      // Never wipe a known WORKING/IDLE state to UNKNOWN on a single transient response glitch
+      sess._unknownStreak = (sess._unknownStreak || 0) + 1;
+      kind = (sess.kind && sess.kind !== 'UNKNOWN' && sess._unknownStreak < 3) ? sess.kind : 'UNKNOWN';
     }
 
     sess.respId = respId;
@@ -959,10 +1032,15 @@
     try {
       let targets;
       if (singleKey) {
-        targets = state.sessions[singleKey] ? [state.sessions[singleKey]] : [];
+        const s = state.sessions[singleKey];
+        targets = (s && s.convId && s.kind !== 'FREE') ? [s] : [];
       } else {
+        const nowSec = Math.floor(Date.now() / 1000);
         const byAcct = {};
         for (const s of Object.values(state.sessions)) {
+          if (!s.convId || s.kind === 'FREE') continue;
+          // Skip sessions freshly pushed by the backend watcher (< 35s ago) to avoid redundant RPC crawl
+          if (s.kind !== 'UNKNOWN' && s.lastPollTs && (nowSec - s.lastPollTs) < 35) continue;
           (byAcct[s.acct] ||= []).push(s);
         }
         targets = [];
@@ -1492,6 +1570,7 @@
     .zf-pill.approval { color: #fb923c; border-color: #c2410c; background: #431407; }
     .zf-pill.resume { color: #facc15; border-color: #a16207; background: #422006; }
     .zf-pill.zombie { color: #f87171; border-color: #b91c1c; background: #450a0a; }
+    .zf-pill.free { color: #a78bfa; border-color: #5b21b6; background: #2e1065; }
     .zf-spacer { flex: 1; }
     .zf-btn {
       padding: 4px 9px;
@@ -1632,10 +1711,22 @@
     .zf-sess-card.kind-RESUME { border-left: 3px solid #facc15; }
     .zf-sess-card.kind-ZOMBIE { border-left: 3px solid #ef4444; }
     .zf-sess-card.kind-IDLE { border-left: 3px solid #475569; opacity: 0.8; }
+    .zf-sess-card.kind-FREE { border-left: 3px solid #7c3aed; opacity: 0.78; border-style: dashed; }
     .zf-sess-hdr { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-    .zf-sess-left { display: flex; align-items: center; gap: 5px; min-width: 0; }
-    .zf-acct-chip { font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 4px; background: #1e293b; color: #93c5fd; border: 1px solid #334155; }
-    .zf-sess-name { font-weight: 700; color: #f8fafc; font-size: 12.5px; }
+    .zf-sess-left { display: flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; }
+    .zf-acct-chip { font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 4px; background: #1e293b; color: #93c5fd; border: 1px solid #334155; flex-shrink: 0; }
+    .zf-sess-name { font-weight: 700; color: #f8fafc; font-size: 12.5px; flex-shrink: 0; }
+    .zf-proj-badge {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 4px;
+      border: 1px solid #334155;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 110px;
+    }
     .zf-sess-right { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
     .zf-state-badge {
       font-size: 9.5px;
@@ -1651,6 +1742,7 @@
     .zf-st-RESUME { background: #422006; color: #facc15; border: 1px solid #ca8a04; }
     .zf-st-ZOMBIE { background: #450a0a; color: #f87171; border: 1px solid #dc2626; }
     .zf-st-IDLE { background: #1e293b; color: #94a3b8; border: 1px solid #334155; }
+    .zf-st-FREE { background: #2e1065; color: #c4b5fd; border: 1px solid #6d28d9; }
     .zf-st-DRAIN { background: #451a03; color: #fbbf24; border: 1px solid #d97706; }
     .zf-st-ERROR, .zf-st-UNKNOWN { background: #27272a; color: #a1a1aa; border: 1px solid #52525b; }
 
@@ -1780,7 +1872,7 @@
   document.body.appendChild(rootEl);
 
   function countKinds() {
-    const c = { ALL: 0, WORKING: 0, 'DONE+DL': 0, APPROVAL: 0, RESUME: 0, ZOMBIE: 0, IDLE: 0 };
+    const c = { ALL: 0, WORKING: 0, 'DONE+DL': 0, APPROVAL: 0, RESUME: 0, ZOMBIE: 0, IDLE: 0, FREE: 0 };
     for (const s of Object.values(state.sessions)) {
       c.ALL++;
       if (c[s.kind] !== undefined) c[s.kind]++;
@@ -1794,7 +1886,7 @@
     const dotCls = state.captchaGate.active ? 'zf-dot captcha' : state.settings.paused ? 'zf-dot paused' : 'zf-dot';
 
     topbarEl.appendChild(
-      el('div', { className: 'zf-brand' }, el('span', { className: dotCls }), el('span', { text: 'Zed · Gemini Fleet' }))
+      el('div', { className: 'zf-brand' }, el('span', { className: dotCls }), el('span', { text: 'Gemini Fleet' }))
     );
 
     const pills = el('div', { className: 'zf-pills' });
@@ -1806,6 +1898,7 @@
       ['RESUME', `Resume ${counts.RESUME}`, 'resume'],
       ['ZOMBIE', `Zombie ${counts.ZOMBIE}`, 'zombie'],
       ['IDLE', `Idle ${counts.IDLE}`, ''],
+      ['FREE', `Free ${counts.FREE}`, 'free'],
     ];
     for (const [k, label, cls] of pillSpecs) {
       pills.appendChild(
@@ -1902,6 +1995,7 @@
     for (const a of accts) {
       const list = acctSessions(a.acct);
       const workingCnt = list.filter((s) => s.kind === 'WORKING' || s.kind === 'APPROVAL' || s.kind === 'RESUME').length;
+      const freeCnt = list.filter((s) => !s.convId || s.kind === 'FREE').length;
       const drainingCnt = list.filter((s) => s.draining).length;
       const target = ensureTargetWorkers(a.acct);
       const planCls =
@@ -1910,7 +2004,7 @@
       const countNode = el(
         'span',
         {},
-        `${workingCnt} working · ${list.length} tracked`,
+        freeCnt > 0 ? `${workingCnt} work · ${freeCnt} free · ${list.length}` : `${workingCnt} working · ${list.length} tracked`,
         drainingCnt > 0 ? el('span', { className: 'zf-drain-tag', text: ` (→${target})` }) : null
       );
 
@@ -1971,6 +2065,7 @@
 
   let controlsMounted = false;
   let acctSelEl = null;
+  let projSelEl = null;
 
   function renderControlsBar() {
     const accts = Object.values(state.accounts).sort((a, b) => a.acct - b.acct);
@@ -1983,9 +2078,16 @@
           renderSessions();
         },
       });
+      projSelEl = el('select', {
+        className: 'zf-select',
+        onChange: (e) => {
+          state.settings.filterProj = e.target.value;
+          renderSessions();
+        },
+      });
       const searchInput = el('input', {
         className: 'zf-input',
-        placeholder: 'Filter workers or status…',
+        placeholder: 'Filter worker, project, or status…',
         value: state.settings.search,
         style: { minWidth: '210px' },
         onInput: (e) => {
@@ -2007,7 +2109,7 @@
         }),
         'Auto-Approve confirmations (denies Drive connect)'
       );
-      controlsBarEl.append(acctSelEl, searchInput, autoApproveLbl);
+      controlsBarEl.append(acctSelEl, projSelEl, searchInput, autoApproveLbl);
       controlsMounted = true;
     }
     if (acctSelEl) {
@@ -2021,9 +2123,27 @@
       }
       acctSelEl.value = curVal;
     }
+    if (projSelEl) {
+      const curProj = state.settings.filterProj || 'ALL';
+      const projSet = new Set();
+      for (const s of Object.values(state.sessions)) {
+        if (s.convId && s.project) projSet.add(String(s.project));
+      }
+      clearNode(projSelEl);
+      projSelEl.appendChild(el('option', { value: 'ALL', text: 'All Projects' }));
+      projSelEl.appendChild(el('option', { value: '__FREE__', text: 'Unnamed / Free' }));
+      for (const p of [...projSet].sort()) {
+        projSelEl.appendChild(el('option', { value: p, text: `Project: ${p}` }));
+      }
+      projSelEl.value = [...projSelEl.options].some((o) => o.value === curProj) ? curProj : 'ALL';
+      state.settings.filterProj = projSelEl.value;
+    }
   }
 
   function statusLineForSession(s, silentStr) {
+    if (!s.convId || s.kind === 'FREE') {
+      return { text: 'No active session — available to claim', isIdle: true };
+    }
     if (s.kind === 'IDLE' || s.kind === 'DONE+DL') {
       return { text: 'Done + output downloaded; idle', isIdle: true };
     }
@@ -2056,13 +2176,19 @@
     }
 
     const q = state.settings.search.trim().toLowerCase();
-    const orderRank = { APPROVAL: 0, ZOMBIE: 1, RESUME: 2, WORKING: 3, 'DONE+DL': 4, ERROR: 5, IDLE: 6, UNKNOWN: 7 };
+    const fp = state.settings.filterProj || 'ALL';
+    const orderRank = { APPROVAL: 0, ZOMBIE: 1, RESUME: 2, WORKING: 3, 'DONE+DL': 4, ERROR: 5, IDLE: 6, FREE: 7, UNKNOWN: 8 };
     const list = Object.values(state.sessions)
       .filter((s) => {
         if (state.settings.filterKind !== 'ALL' && s.kind !== state.settings.filterKind) return false;
         if (state.settings.filterAcct !== 'ALL' && String(s.acct) !== state.settings.filterAcct) return false;
+        if (fp === '__FREE__') {
+          if (s.convId && s.project) return false;
+        } else if (fp !== 'ALL') {
+          if (!s.convId || s.project !== fp) return false;
+        }
         if (q) {
-          const hay = `${s.name} ${s.title || ''} ${s.convId} ${s.lastStep || ''}`.toLowerCase();
+          const hay = `${s.name} ${s.project || ''} ${s.title || ''} ${s.convId || ''} ${s.lastStep || ''}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
@@ -2084,10 +2210,11 @@
 
     const nowSec = Math.floor(Date.now() / 1000);
     for (const s of list) {
-      const key = `${s.acct}:${s.convId}`;
+      const key = slotKeyFor(s.acct, s.convId, s.name);
       const cssKind = s.kind.replace('+', '-');
       const silentStr = s.lastChangeTs ? fmtDur(nowSec - s.lastChangeTs) : '—';
       const line = statusLineForSession(s, silentStr);
+      const showProj = Boolean(s.convId && s.kind !== 'FREE' && s.project);
 
       const card = el(
         'div',
@@ -2099,29 +2226,46 @@
             'div',
             { className: 'zf-sess-left' },
             el('span', { className: 'zf-acct-chip', text: `u/${s.acct}` }),
-            el('span', { className: 'zf-sess-name', text: s.name || s.convId.slice(0, 8), title: s.convId })
+            el('span', { className: 'zf-sess-name', text: s.name || (s.convId ? s.convId.slice(0, 8) : 'slot'), title: s.convId || 'No active session' }),
+            showProj
+              ? el('span', {
+                  className: 'zf-proj-badge',
+                  style: projectBadgeStyle(s.project),
+                  text: s.project,
+                  title: `Project: ${s.project}`,
+                })
+              : null
           ),
           el(
             'div',
             { className: 'zf-sess-right' },
             s.draining ? el('span', { className: 'zf-state-badge zf-st-DRAIN', text: 'Draining' }) : null,
             el('span', { className: `zf-state-badge zf-st-${cssKind}`, text: s.kind }),
-            el('button', {
-              className: 'zf-btn xs',
-              text: 'Inspect',
-              onClick: () => {
-                state.drawerKey = key;
-                renderModals();
-              },
-            })
+            s.convId
+              ? el('button', {
+                  className: 'zf-btn xs',
+                  text: 'Inspect',
+                  onClick: () => {
+                    state.drawerKey = key;
+                    renderModals();
+                  },
+                })
+              : null
           )
         ),
         el('div', { className: `zf-step-line${line.isIdle ? ' idle' : ''}`, text: line.text, title: line.text }),
         el(
           'div',
           { className: 'zf-sess-meta' },
-          el('span', { text: s.kind === 'WORKING' ? `Step ${s.stepCount || 0} · updated ${silentStr} ago` : `Updated ${silentStr} ago` }),
-          el('span', { text: s.convId.slice(0, 8) })
+          el('span', {
+            text:
+              !s.convId || s.kind === 'FREE'
+                ? 'Ready for any agy session'
+                : s.kind === 'WORKING'
+                ? `Step ${s.stepCount || 0} · updated ${silentStr} ago`
+                : `Updated ${silentStr} ago`,
+          }),
+          el('span', { text: s.convId ? s.convId.slice(0, 8) : 'unnamed' })
         )
       );
       sessGridEl.appendChild(card);
@@ -2196,7 +2340,7 @@
           ),
           el('div', {
             style: { fontSize: '11.5px', color: '#94a3b8' },
-            text: `State: ${s.kind}${s.draining ? ' (DRAINING)' : ''} · respId: ${s.respId || '—'} · zips: ${(s.zipNames || []).join(', ') || 'none'}`,
+            text: `Project: ${s.project || 'unnamed'} · State: ${s.kind}${s.draining ? ' (DRAINING)' : ''} · respId: ${s.respId || '—'} · zips: ${(s.zipNames || []).join(', ') || 'none'}`,
           }),
           el('div', { className: 'zf-section-title', text: `Status Updates (${s.stepCount || 0})` }),
           el('pre', { className: 'zf-pre', text: stepsText }),
@@ -2280,17 +2424,24 @@
           persistState();
           renderAll();
         }
+      } else if (m.type === 'WORKER_RELEASED') {
+        window.__ZED_FLEET_PANEL__?.releaseWorker?.(m.acct, m.name, m.oldConvId);
       } else if (m.type === 'PROMPT_STARTED') {
         const acct = Number(m.acct);
         const convId = String(m.convId || '').replace(/^c_/, '');
-        const key = `${acct}:${convId}`;
+        const wName = String(m.name || `u${acct}_${convId.slice(0, 6)}`);
+        const key = slotKeyFor(acct, convId, wName);
+        // Remove any prior FREE slot or replaced oldConvId entry for the same worker name
+        delete state.sessions[slotKeyFor(acct, null, wName)];
+        if (m.oldConvId) delete state.sessions[slotKeyFor(acct, m.oldConvId, wName)];
         let s = state.sessions[key];
         const nowTs = Math.floor(Date.now() / 1000);
         if (!s && convId) {
           s = {
             acct,
             convId,
-            name: String(m.name || `u${acct}_${convId.slice(0, 6)}`),
+            name: wName,
+            project: m.project ? String(m.project) : null,
             title: '',
             kind: 'WORKING',
             candState: [1],
@@ -2305,7 +2456,7 @@
             tsSec: nowTs,
             lastChangeTs: nowTs,
             firstSeenTs: nowTs,
-            lastPollTs: 0,
+            lastPollTs: nowTs,
             ackedRespId: null,
             draining: false,
           };
@@ -2318,12 +2469,14 @@
         if (s) {
           s.kind = 'WORKING';
           s.candState = [1];
+          if (m.project) s.project = String(m.project);
           if (m.respId) s.respId = String(m.respId);
           s.stepCount = 0;
           s.lastStep = 'Starting turn…';
           s.lastChangeTs = nowTs;
+          s.lastPollTs = nowTs;
           persistState();
-          addLog('info', `Worker ${s.name} (u/${s.acct}) started new turn.`);
+          addLog('info', `Worker ${s.name}${s.project ? ` [${s.project}]` : ''} (u/${s.acct}) started new turn.`);
           renderAll();
         }
       } else if ((m.type === 'SYNC_SESSIONS' || m.type === 'SYNC_STATE' || m.type === 'zed_fleet_sync') && Array.isArray(m.sessions)) {
@@ -2367,28 +2520,84 @@
       }
       return out;
     },
+    releaseWorker: (acct, name, oldConvId = null) => {
+      const a = Number(acct);
+      const wName = String(name || '');
+      const nowSec = Math.floor(Date.now() / 1000);
+      for (const [k, s] of Object.entries(state.sessions)) {
+        if (Number(s.acct) === a && (s.name === wName || (oldConvId && s.convId === String(oldConvId).replace(/^c_/, '')))) {
+          delete state.sessions[k];
+        }
+      }
+      if (wName) {
+        const freeKey = slotKeyFor(a, null, wName);
+        state.sessions[freeKey] = {
+          acct: a,
+          convId: null,
+          name: wName,
+          project: null,
+          title: '',
+          kind: 'FREE',
+          candState: null,
+          respId: null,
+          stepCount: 0,
+          lastStep: '',
+          steps: [],
+          respTail: '',
+          respFull: '',
+          dlUrls: [],
+          zipNames: [],
+          tsSec: nowSec,
+          lastChangeTs: nowSec,
+          firstSeenTs: nowSec,
+          lastPollTs: nowSec,
+          ackedRespId: null,
+          draining: false,
+        };
+      }
+      if (state.drawerKey && oldConvId && state.drawerKey === `${a}:${String(oldConvId).replace(/^c_/, '')}`) {
+        state.drawerKey = null;
+      }
+      persistState();
+      addLog('info', `Released worker ${wName} (u/${a}) — session closed, now unnamed & free.`);
+      renderAll();
+      return { ok: true };
+    },
     seedSessions: (items, opts = {}) => {
       let added = 0;
       const incomingKeys = new Set();
       const nowSec = Math.floor(Date.now() / 1000);
       for (const it of items || []) {
         const acct = Number(it.acct);
-        const convId = String(it.convId || '').replace(/^c_/, '');
-        if (!convId) continue;
-        const key = `${acct}:${convId}`;
+        const convId = it.convId ? String(it.convId).replace(/^c_/, '') : null;
+        const wName = String(it.name || (convId ? `u${acct}_${convId.slice(0, 6)}` : ''));
+        if (!convId && !wName) continue;
+        const key = slotKeyFor(acct, convId, wName);
         incomingKeys.add(key);
-        const rawKind = String(it.kind || 'UNKNOWN');
+        const rawKind = convId ? String(it.kind || 'UNKNOWN') : 'FREE';
         const mappedKind =
           rawKind === 'LIVE' ? 'WORKING'
           : rawKind === 'DONE_ACKED' ? 'IDLE'
           : rawKind === 'DONE_APPROVAL' ? 'APPROVAL'
           : rawKind === 'DONE_RESUME' ? 'RESUME'
           : rawKind;
+        const incomingProj = convId && mappedKind !== 'FREE' && it.project ? String(it.project) : null;
+
+        // Deduplicate by (acct, name) when transitioning between FREE <-> active convId
+        if (wName) {
+          for (const [ek, es] of Object.entries(state.sessions)) {
+            if (ek !== key && Number(es.acct) === acct && es.name === wName) {
+              delete state.sessions[ek];
+            }
+          }
+        }
+
         if (!state.sessions[key]) {
           state.sessions[key] = {
             acct,
             convId,
-            name: String(it.name || `u${acct}_${convId.slice(0, 6)}`),
+            name: wName,
+            project: incomingProj,
             title: String(it.title || ''),
             kind: mappedKind,
             candState: it.candState || null,
@@ -2411,22 +2620,37 @@
         } else {
           const s = state.sessions[key];
           s.draining = false;
-          if (it.name) s.name = String(it.name);
-          if (it.ackedRespId) {
-            s.ackedRespId = String(it.ackedRespId);
-          }
-          if (opts?.liveUpdate || (mappedKind && mappedKind !== 'UNKNOWN')) {
-            const isAcked = s.ackedRespId && it.respId && String(it.respId) === String(s.ackedRespId);
-            s.kind = (mappedKind === 'DONE+DL' && isAcked) ? 'IDLE' : mappedKind;
-            if (it.respId) s.respId = String(it.respId);
-            if (it.candState !== undefined && it.candState !== null) s.candState = it.candState;
-            if (typeof it.stepCount === 'number') s.stepCount = it.stepCount;
-            if (typeof it.lastStep === 'string' && it.lastStep) s.lastStep = it.lastStep;
-            if (typeof it.respTail === 'string' && it.respTail) s.respTail = it.respTail;
-            if (Array.isArray(it.dlUrls)) s.dlUrls = it.dlUrls;
-            if (Array.isArray(it.zipNames)) s.zipNames = it.zipNames;
-            if (it.lastChangeTs) s.lastChangeTs = Number(it.lastChangeTs);
+          if (wName) s.name = wName;
+          if (!convId || mappedKind === 'FREE') {
+            s.convId = null;
+            s.project = null;
+            s.kind = 'FREE';
+            s.lastStep = '';
+            s.stepCount = 0;
+            s.respId = null;
             s.lastPollTs = nowSec;
+          } else {
+            if (incomingProj !== null) s.project = incomingProj;
+            else if (it.project === null) s.project = null;
+            if (it.ackedRespId) {
+              s.ackedRespId = String(it.ackedRespId);
+            }
+            // CRITICAL: NEVER allow an UNKNOWN status to overwrite an already-known live worker state!
+            const isMeaningful = Boolean(mappedKind && mappedKind !== 'UNKNOWN');
+            if (isMeaningful) {
+              const isAcked = s.ackedRespId && it.respId && String(it.respId) === String(s.ackedRespId);
+              s.kind = (mappedKind === 'DONE+DL' && isAcked) ? 'IDLE' : mappedKind;
+              const sameResp = !it.respId || (s.respId && String(it.respId) === String(s.respId));
+              if (it.respId) s.respId = String(it.respId);
+              if (it.candState !== undefined && it.candState !== null) s.candState = it.candState;
+              if (typeof it.stepCount === 'number' && (it.stepCount > 0 || !sameResp)) s.stepCount = it.stepCount;
+              if (typeof it.lastStep === 'string' && it.lastStep) s.lastStep = it.lastStep;
+              if (typeof it.respTail === 'string' && it.respTail) s.respTail = it.respTail;
+              if (Array.isArray(it.dlUrls)) s.dlUrls = it.dlUrls;
+              if (Array.isArray(it.zipNames)) s.zipNames = it.zipNames;
+              if (it.lastChangeTs) s.lastChangeTs = Number(it.lastChangeTs);
+              s.lastPollTs = nowSec;
+            }
           }
         }
       }
@@ -2435,6 +2659,7 @@
           if (!incomingKeys.has(k)) delete state.sessions[k];
         }
       }
+      state.lastSessionPollTs = Date.now();
       // Sync targetWorkers to match seeded/authoritative count and clear draining on active accounts
       for (const a of Object.values(state.accounts)) {
         if (!a.isDasher) {

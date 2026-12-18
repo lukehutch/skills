@@ -21,6 +21,7 @@ Trusted-Types-compliant dark telemetry dashboard that:
 
 import argparse
 import base64
+import fcntl
 import json
 import os
 import pathlib
@@ -36,15 +37,22 @@ STATE_DIR = pathlib.Path(
 ROSTER_FILE = STATE_DIR / "gemini_bus_roster.json"
 SESSIONS_FILE = STATE_DIR / "gemini_backend_sessions.json"
 STATE_FILE = STATE_DIR / "gemini_backend_state.json"
+POOL_LOCK_FILE = STATE_DIR / "gemini_pool.lock"
 
 
 def ab_eval(session: str, js: str, timeout: int = 30) -> object:
-    raw = subprocess.check_output(
-        ["agent-browser", "--session", session, "eval", js],
-        text=True,
-        stderr=subprocess.STDOUT,
-        timeout=timeout,
-    ).strip()
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(POOL_LOCK_FILE, "a+") as lock_f:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        try:
+            raw = subprocess.check_output(
+                ["agent-browser", "--session", session, "eval", js],
+                text=True,
+                stderr=subprocess.STDOUT,
+                timeout=timeout,
+            ).strip()
+        finally:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
     if not raw:
         return None
     val = json.loads(raw)
@@ -83,13 +91,31 @@ def collect_seed_sessions() -> list[dict]:
             "DONE_RESUME": "RESUME",
         }.get(k, k or "UNKNOWN")
 
-    def build_entry(acct: int, cid: str, name: str) -> dict:
+    def build_entry(acct: int, cid: str | None, name: str, project: str | None = None) -> dict:
+        if not cid:
+            return {
+                "acct": acct,
+                "convId": None,
+                "name": name,
+                "project": None,
+                "kind": "FREE",
+                "candState": None,
+                "respId": None,
+                "stepCount": 0,
+                "lastStep": "",
+                "lastChangeTs": None,
+                "firstSeenTs": None,
+                "lastPollTs": None,
+                "ackedRespId": None,
+            }
         key = f"{acct}:{cid}"
         cs = conv_state.get(key, {})
+        proj = project or cs.get("project") or None
         return {
             "acct": acct,
             "convId": cid,
             "name": name,
+            "project": proj,
             "kind": map_kind(str(cs.get("kind") or "")),
             "candState": cs.get("candState"),
             "respId": cs.get("respId"),
@@ -101,7 +127,22 @@ def collect_seed_sessions() -> list[dict]:
             "ackedRespId": acked_map.get(key),
         }
 
-    by_key: dict[tuple[int, str], dict] = {}
+    by_slot: dict[tuple[int, str], dict] = {}
+    seen_cids: set[tuple[int, str]] = set()
+    if SESSIONS_FILE.exists():
+        try:
+            extra = json.loads(SESSIONS_FILE.read_text())
+            for entry in extra.get("sessions", []):
+                acct = int(entry["acct"])
+                raw_cid = entry.get("convId")
+                cid = str(raw_cid).replace("c_", "", 1) if raw_cid else None
+                name = str(entry.get("name") or (f"u{acct}_{cid[:6]}" if cid else f"u{acct}_slot"))
+                proj = str(entry["project"]) if cid and entry.get("project") else None
+                by_slot[(acct, name)] = build_entry(acct, cid, name, project=proj)
+                if cid:
+                    seen_cids.add((acct, cid))
+        except Exception:
+            pass
     if ROSTER_FILE.exists():
         try:
             roster = json.loads(ROSTER_FILE.read_text())
@@ -109,19 +150,13 @@ def collect_seed_sessions() -> list[dict]:
                 m = re.match(r"^https://gemini\.google\.com/u/(\d+)/app/([0-9a-f]+)", str(entry.get("url") or ""))
                 if m:
                     acct, cid = int(m.group(1)), m.group(2)
-                    by_key[(acct, cid)] = build_entry(acct, cid, str(entry.get("name") or f"u{acct}_{cid[:6]}"))
+                    name = str(entry.get("name") or f"u{acct}_{cid[:6]}")
+                    if (acct, cid) not in seen_cids and (acct, name) not in by_slot:
+                        by_slot[(acct, name)] = build_entry(acct, cid, name, project=entry.get("project"))
+                        seen_cids.add((acct, cid))
         except Exception:
             pass
-    if SESSIONS_FILE.exists():
-        try:
-            extra = json.loads(SESSIONS_FILE.read_text())
-            for entry in extra.get("sessions", []):
-                acct, cid = int(entry["acct"]), str(entry["convId"])
-                if (acct, cid) not in by_key:
-                    by_key[(acct, cid)] = build_entry(acct, cid, str(entry.get("name") or f"u{acct}_{cid[:6]}"))
-        except Exception:
-            pass
-    return sorted(by_key.values(), key=lambda x: (x["acct"], x["name"]))
+    return sorted(by_slot.values(), key=lambda x: (x["acct"], x["name"]))
 
 
 def ab_tab_list(session: str) -> list[dict]:

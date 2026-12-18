@@ -17,12 +17,14 @@ All executable scripts and the visualizer bundle live directly alongside this sk
 
 | File | Purpose |
 | :--- | :--- |
-| [`agent-browser-dev/gemini_backend.py`](agent-browser-dev/gemini_backend.py) | 100% zero-tab direct-to-server CLI controller (`scan`, `quota`, `prompt`, `prompt-batch`, `approve`, `new-worker`, `audit-effort`, `download`, `abort`, `ack`, `list-convs`, `sync-panel`, `watch`) using `executeSubscription` + pure Protobuf `x-goog-ext-525001261-bin` (`4 Neon High` / `THINKING_LEVEL_EXTENDED`), `SavedConversationPageQuery`, `UsagePageRefetchQuery`, and `batchexecute` RPCs. |
-| [`agent-browser-dev/gemini_panel.py`](agent-browser-dev/gemini_panel.py) | Injector & CLI (`inject`, `status`, `seed`, `eject`) that unwires Gemini Web's Angular UI on the single attached tab and mounts the Trusted-Types-safe Fleet Control Panel visualizer. |
-| [`agent-browser-dev/gemini_fleet_panel.js`](agent-browser-dev/gemini_fleet_panel.js) | Single-Tab Gemini Fleet Control Panel bundle (compact quota & worker-pool cards, `+ worker` / `- worker` zero-popup GraphQL provisioning and graceful draining, live status grid, `Inspect` modal, `BroadcastChannel` sync, and fail-closed CAPTCHA gate). |
+| [`agent-browser-dev/gemini_backend.py`](agent-browser-dev/gemini_backend.py) | 100% zero-tab multi-project direct-to-server CLI controller (`scan`, `quota`, `prompt`, `prompt-batch`, `claim`, `release`, `list-free`, `tag-project`, `approve`, `new-worker`, `audit-effort`, `download`, `abort`, `ack`, `list-convs`, `sync-panel`, `watch --project <proj>`) using `executeSubscription`, `SavedConversationPageQuery`, `UsagePageRefetchQuery`, `useDeleteConversationMutation`, and `batchexecute` RPCs. |
+| [`agent-browser-dev/gemini_panel.py`](agent-browser-dev/gemini_panel.py) | Injector & CLI (`inject`, `status`, `seed`, `eject`) that unwires Gemini Web's Angular UI on the single attached tab and mounts the Trusted-Types-safe Fleet Control Panel visualizer (with `gemini_pool.lock` serialization). |
+| [`agent-browser-dev/gemini_fleet_panel.js`](agent-browser-dev/gemini_fleet_panel.js) | Single-Tab Multi-Project Gemini Fleet Control Panel bundle (compact quota & worker-pool cards, color-coded per-worker project badges removed on session close, `FREE` unnamed slot tracking, `+ worker` / `- worker` pool sizing, live status grid with zero `UNKNOWN` status-loss wipes, `Inspect` modal, `BroadcastChannel` sync, and fail-closed CAPTCHA gate). |
+| [`agent-browser-dev/sandbox_mbx_env.sh`](agent-browser-dev/sandbox_mbx_env.sh) | Project-agnostic multi-project shared-VM Mr. Boxington (`mbx` v2.2.0) setup script so concurrent Rust/C/C++ build trees across multiple projects on the same account VM share one RAM/CPU/PSI scheduler & disk GC while isolating per-project shims, target views, and workdirs. |
 
 **Runtime State & Environment Variables (Never Stored Inside the Skill Repo):**
-- `GEMINI_FLEET_STATE_DIR` (default: `~/.cache/gemini-web-fleet`, mode `0700`): stores mutable local state (`gemini_backend_sessions.json`, `gemini_backend_state.json`, optional legacy `gemini_bus_roster.json`).
+- `GEMINI_FLEET_STATE_DIR` (default: `~/.cache/gemini-web-fleet`, mode `0700`): stores atomic flock-protected local state (`gemini_backend_sessions.json`, `gemini_backend_state.json`, `gemini_pool.lock`, `gemini_fleet_state.lock`, and per-project `dispatch_<projName>/` queues).
+- `GEMINI_PROJECT` (optional): default `--project <projName>` namespace for multi-`agy` cooperative watching and claiming.
 - `GEMINI_BROWSER_SESSION` (default: `gemini-pool`): `agent-browser --session` name attached to Chrome.
 - `GEMINI_DEFAULT_MODEL` (default: `4 Neon`) and `GEMINI_DEFAULT_EFFORT` (default: `high` → `THINKING_LEVEL_EXTENDED`).
 - `GEMINI_CONTINUE_PROMPT` (optional): overrides the default autonomous `Continue` resume prompt.
@@ -74,6 +76,7 @@ From **one single tab** on `https://gemini.google.com`, same-origin `fetch(..., 
 | **7. Zero-Tab Task Submission, Resumes, New Workers & Safe Approvals (`4 Neon High`)** | `POST /u/<K>/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeSubscription` (`graphqlSubscriptionChatTransportSubscription`, auto-discovered by operation name from live `gstatic.com` chunks) | Headers: `X-Framework-XSRF-Token` (from `GET /u/<K>/_/BardChatUi/graphql/xsrfToken`, plain text) + **`x-goog-ext-525001261-bin`** (wire-format Protobuf `BardApplicationMetadata`: field `15=3` `MODE_CATEGORY_PRO` / `4 Neon`, field `16=2` `THINKING_LEVEL_EXTENDED` / `High`). Body: `{ querySignature, variables: { input: { request: { interfaceLocale: { languageCode: "en" }, enableTokenStreaming: true, disableQuiz: false, clientCapabilities: ["AST", "SIMPLIFIED_CONVERSATION_TURN_CONTRACT", "MULTI_MODE_PICKER", "UPDATE_ACTION_ROW_OPTIONS", "REMY_CONFIRMATION_BOOKING_CARD"], requestedModeCategory: "MODE_CATEGORY_PRO", requestedThinkingLevel: "THINKING_LEVEL_EXTENDED", smartModelSelectionEnabled: false, isFirstRequestAfterManualPickerOverride: true, userSelectedFeatureMode: "FEATURE_MODE_REMY", isAgentChat: true, query: { text }, conversationContinuationIdentifiers?: { conversationId: "c_<cid>" }, isConfirmationResponse?: true } } } }` | Starts a new Task (`convId` omitted → returned in `ROUTED` chunk), resumes an existing Task, or approves a safe `remyConfirmationCard` (`"Allow"`) with **zero tab navigation, zero DOM clicks, zero popups, and zero minified JS symbols**. Wait cleanly for `GOAL_STATUS_RUNNING` / `modelThoughtSummary` (~3–10s, capped at 17s < 25s CDP limit) before calling `reader.cancel()`. **CRITICAL:** Always set `THINKING_LEVEL_EXTENDED` (`2` → server-verified `"4 Neon High"`): the Web UI hides Thinking level in Task mode (defaulting every UI Task turn to `THINKING_LEVEL_STANDARD` = Low!), AND sending `THINKING_LEVEL_DEEP_THINK` (`3`) on `4 Neon` is silently downgraded by Google's server to `THINKING_LEVEL_STANDARD` (Low)! |
 | **8. Effort Verification & Approval Card Inspection** | `POST /u/<K>/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery` (`SavedConversationPageQuery`) | `{ querySignature, variables: { conversationId: "c_<cid>" } }` + `X-Framework-XSRF-Token` | Returns latest turn's server-recorded `response.modelAttributionName` (`"4 Neon High"`), `response.resolvedModeCategory`, `response.thinkingLevel` (`"THINKING_LEVEL_EXTENDED"`), and `remyConfirmationCard` (`headerText`, `bodyText`, `groupedPrimaryActions[].action.userQuery`) so approvals are safety-checked (always refusing Drive/Workspace/Gmail/Calendar/Keep/Tasks/YouTube connectors) before sending `"Allow"`. |
 | **9. Account Default Model & Thinking Preference** | `POST /u/<K>/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery` (`useModelPreferenceMutationMutation`) | `{ querySignature, variables: { input: { lastSelectedModeIdOnWeb: "797f3d0293f288ad", lastSelectedModeCategoryOnWeb: "MODE_CATEGORY_PRO", lastSelectedThinkingLevelOnWeb: "THINKING_LEVEL_EXTENDED" } } }` | Updates the account's persisted default model & thinking level cleanly via GraphQL (`updateResult: "SUCCESS"`). |
+| **10. Close / Delete Conversation (Release Worker Slot)** | `POST /u/<K>/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery` (`useDeleteConversationMutation`, sig `2/tdJ4zFa8opZfTfpdLPEa9x9Vwqp+aFSZ7H8xsdLhj84=`, auto-healed by op name) | `{ querySignature, variables: { request: { conversationId: "c_<cid>" } } }` + `X-Framework-XSRF-Token` | Permanently deletes a finished conversation on Google's backend (`deleteConversation._isPresent: true`) with zero tabs/DOM clicks so the worker slot becomes unnamed (`convId: null, project: null`) and immediately reclaimable by any `agy` instance. |
 
 ### Rate-Limit, Anti-CAPTCHA & Anti-Bot Integrity Rules (ABSOLUTE)
 
@@ -95,6 +98,28 @@ From **one single tab** on `https://gemini.google.com`, same-origin `fetch(..., 
    - **Practical Concurrency Sweet Spot:**
      - **Hard cap:** `15` tracked/running slots per Ultra account (`<= 14` leaves 1 recovery slot for zombie aborts/approvals).
      - **Workload mix per account:** Keep **`<= 8–10` heavy Rust-compiling workers** active simultaneously per account (up to **`12–15`** when mixed with lighter pure-Zed, Lean 4, C11, charting, or docs jobs) so RAM (`3.5 GiB` scheduler budget) and disk (`4 GiB` cache + `>= 4 GiB` free floor) stay completely OOM-free and `ENOSPC`-free.
+
+    - **Multi-Project Shared-VM Safety (Multiple Projects on One Account VM):**
+      - Use the project-agnostic [`agent-browser-dev/sandbox_mbx_env.sh`](agent-browser-dev/sandbox_mbx_env.sh) (with `MBX_PROJECT=<projName>`).
+      - **ONE shared VM-wide `/working_dir/.mbx` root** across all projects on that account ensures: (a) a single machine-wide `mbx` scheduler bounds total RAM (`3.5 GiB`) and CPUs (`2`) across ALL concurrent projects simultaneously (preventing Project A + Project B from double-spending the 7.8 GiB RAM ceiling); (b) a single automatic GC (`4 GiB` max / `4 GiB` min free / `1m` interval) bounds combined disk use across all projects; (c) shared third-party crates (`serde`, `syn`, `clap`, `tokio`, `blake3`, ...) compile once per VM and hardlink across projects with zero action-key collisions.
+      - **Strict per-project isolation:** `MBX_SHIMS_DIR=/working_dir/.mbx/shims/<projName>` (outside git trees), `MBX_TARGET_VIEWS=true` + `MBX_TARGET_LANES=true` (isolated per-checkout managed target views), per-project fallback `CARGO_TARGET_DIR=/working_dir/.shared_target_<projName>` (serialized by ONE machine-wide `flock /working_dir/.mbx/build.lock`), conditional `lld` flags (only appended if `lld` is installed), and per-project checkout dirs `/working_dir/work_<projName>_<taskSlug>`. Never delete `/working_dir/.mbx` or another project's `/working_dir/work_<otherProj>_*` directory!
+
+### Multi-`agy`-Instance Project Ownership & Worker Lifecycle (MANDATORY)
+
+Multiple independent `agy` sessions can share the same Chrome `gemini-pool` browser session and worker pool concurrently without ever stealing or interfering with each other's workers:
+
+1. **Mandatory First Line (`# Project: <projName>`):**
+   - Every worker launched from an `agy` session MUST have `# Project: <projName>` as the **very first line of its first prompt**, using one consistent short project name derived from that `agy` session's task (e.g., `# Project: zed`, `# Project: frobenius`, `# Project: physics`).
+   - `gemini_backend.py` enforces this automatically via `--project <projName>` (`ensure_project_header`) and also parses `# Project: <projName>` from `hNvQHb` (`t[2][0][0]`).
+2. **Exclusive Ownership & Claiming ONLY Unnamed Workers:**
+   - Always pass `--project <projName>` to `watch`, `claim`, `prompt`, `prompt-batch`, `new-worker`, `release`, `scan`, and `audit-effort`.
+   - A watcher launched with `--project <projName>` ONLY monitors, approves, resumes, aborts, downloads, and dispatches workers owned by `<projName>`, defaulting to isolated per-project queues/dirs (`~/.cache/gemini-web-fleet/dispatch_<projName>`, `/tmp/fleet_dl_<projName>`, `/tmp/fleet_dl_<projName>/events.jsonl`).
+   - All shared state writes (`gemini_backend_sessions.json`, `gemini_backend_state.json`) are serialized via `gemini_fleet_state.lock`, and all Chrome RPCs via `gemini_pool.lock`.
+   - An `agy` instance can **ONLY grab/claim unnamed (`FREE`) workers** (`project: null`). Targeting any worker owned by a different project fails closed with `PROJECT_OWNERSHIP_CONFLICT`.
+3. **Release Finished Workers Immediately Unless Reusing Context/Build Tree:**
+   - Once a worker reaches `DONE+DL` and its artifact is downloaded:
+     - **If you are NOT immediately assigning a follow-up task** that benefits from the conversation's full context or warm build tree: immediately call `gemini_backend.py --project <projName> release <worker...>` (or queue `{"project": "<projName>", "release": [...]}`). This deletes the Gemini conversation via `useDeleteConversationMutation`, clears `(convId, project)` to `(null, null)`, **removes the project badge from the worker's summary box**, and returns the slot to the unnamed `FREE` pool so this or another `agy` instance can immediately claim it with a fresh `# Project:` session.
+     - **If you intend to keep using the worker** (reusing its context or warm build tree): you may hold onto it, **but you MUST immediately assign its next work unit** — never leave named/owned workers parked idle!
 
 ### Authoritative Worker State Classification
 
@@ -153,10 +178,12 @@ Instead of keeping 40 broken Gemini tabs open, the user opens **one single tab**
     - `- worker` decrements the account's `targetWorkers`. Finished (`IDLE` / `DONE+DL`) workers retire immediately; if tracked drops below active working workers, excess working slots get an amber **`Draining`** badge and stay live until they reach `DONE+DL` (or downloaded `IDLE`), at which point they retire automatically.
     - `+ worker` un-drains a draining worker first, restores a retired slot if present, or provisions a fresh Gemini session and harvests its new `convId`, capped at **`15` workers per account** (Google's hard concurrent-task limit).
     - Exposes `window.__ZED_FLEET_PANEL__.getProvisionedTargets()` for local tooling.
-- **Bottom Worker Grid (Clean Status Monitoring):**
-  - Filter pills (`All`, `Working`, `Done+DL`, `Approval`, `Resume`, `Zombie`, `Idle`), Account dropdown, Search input, and Auto-Approve toggle.
-  - **Inspect-only cards (zero manual action clutter):** No `Download .zip`, `Abort`, `Prompt`, `Poll`, `Open UI`, or `Hide` buttons — only **`Inspect`** in the card header.
-  - Displays **only the single latest status update line** (`Step N · <lastStep>`), or **`"Done + output downloaded; idle"`** for finished/downloaded workers. Full thinking-step history and final output text live exclusively inside the **`Inspect`** modal.
+- **Bottom Worker Grid (Clean Status Monitoring & Project Badges):**
+  - Filter pills (`All`, `Working`, `Done+DL`, `Approval`, `Resume`, `Zombie`, `Idle`, **`Free`**), Account dropdown, **Project dropdown** (`All Projects`, `Unnamed / Free`, per-project), Search input (matches worker, project, status), and Auto-Approve toggle.
+  - **Per-worker Project Badge:** Each active worker's summary box displays a color-coded `<projName>` badge beside its name; when a worker is released/closed (`FREE`, no active session), **the project badge is immediately removed** and the card shows `"No active session — available to claim"`.
+  - **Zero `WORKING -> UNKNOWN` Status Loss:** `push_state_to_panel` always hydrates missing fields from disk state, `seedSessions` never lets `UNKNOWN` overwrite known worker states, `updateSessionFromTurn` tolerates single transient glitches, and `pollAllSessions` skips `FREE` slots and sessions freshly pushed (`< 35s`) by backend watchers.
+  - **Inspect-only cards (zero manual action clutter):** No `Download .zip`, `Abort`, `Prompt`, `Poll`, `Open UI`, or `Hide` buttons — only **`Inspect`** on active sessions.
+  - Displays **only the single latest status update line** (`Step N · <lastStep>`), **`"Done + output downloaded; idle"`** for finished/downloaded sessions, or **`"No active session — available to claim"`** for released unnamed slots. Full thinking-step history and final output text live exclusively inside the **`Inspect`** modal.
 - **Real-Time Zero-Focus `BroadcastChannel('zed_fleet_sync_v1')` Sync:**
   - Whenever `gemini_backend.py` downloads a `.zip` or calls `mark_acked(...)`, it broadcasts `{ type: 'ACK', acct, convId, respId, name }` over `BroadcastChannel('zed_fleet_sync_v1')` (zero tab switch, zero focus steal) — **instantly flipping that worker to `IDLE` (`"Done + output downloaded; idle"`)** in the live panel and triggering graceful drain retirement if queued.
   - Prompt submissions similarly broadcast `PROMPT_STARTED` to immediately flip the card to `WORKING`.
@@ -196,12 +223,21 @@ python3 "$FLEET_DIR/gemini_backend.py" download u3_4 /tmp/harvest_u3_4 --ack
 # 9. Abort a confirmed zombie directly on the backend (NkpXw: [1] -> [2])
 python3 "$FLEET_DIR/gemini_backend.py" abort u0_3
 
-# 10. Run the background autonomous fleet watcher (auto-downloads, auto-approves, auto-resumes at 4 Neon High, auto-aborts zombies)
+# 10. List unnamed FREE worker slots available to claim by any agy instance
+python3 "$FLEET_DIR/gemini_backend.py" list-free
+
+# 11. Claim unnamed FREE slots for a project (auto-prepends `# Project: <projName>` on line 1!)
+python3 "$FLEET_DIR/gemini_backend.py" --project myproj claim /tmp/claim_jobs.json --stagger-s 1.5 --model "4 Neon" --effort xhigh
+
+# 12. Close/delete finished Gemini session(s) and release slot(s) back to unnamed FREE pool
+python3 "$FLEET_DIR/gemini_backend.py" --project myproj release u0_5 u2_8
+
+# 13. Run a project-scoped cooperative background watcher (multiple agy instances can run concurrently!)
 python3 "$FLEET_DIR/gemini_backend.py" watch \
-  --timeout 3600 --interval 90 --spacing-ms 900 \
-  --zombie-mins 15 --zero-step-zombie-mins 8 \
-  --auto-abort-zombies --auto-approve --auto-resume \
-  --auto-download-dir /tmp/fleet_dl --model "4 Neon" --effort high
+  --project myproj --daemon --interval 25 --spacing-ms 750 \
+  --zombie-mins 14 --zero-step-zombie-mins 5 \
+  --auto-abort-zombies --auto-approve --auto-resume --auto-resume-wait \
+  --model "4 Neon" --effort xhigh
 ```
 
 ---
@@ -212,6 +248,7 @@ Always generate prompt files via **Python raw strings (`r"""..."""`)** or **sing
 
 Every worker prompt MUST include:
 
+0. **Mandatory Line 1 (`# Project: <projName>`):** The very first line of the first prompt on any newly started/claimed session MUST be `# Project: <projName>` using one consistent short project name for all workers launched by that `agy` session (auto-enforced by `gemini_backend.py --project <projName>`).
 1. **Mandatory Step 0 (Non-Destructive Fresh Sync — Never Work on a Stale Tree):**
    ```text
    git fetch origin && git checkout -B <task-branch> origin/main
@@ -279,4 +316,5 @@ Then uncheck remote debugging at `chrome://inspect/#remote-debugging` when finis
 | `"You have too many tasks running (limit: 15)"` on `new-worker`, `prompt`, or `approve` | Hit Google's hard per-account ceiling of **15 concurrent running Tasks** (including un-aborted `ZOMBIE` turns in `candState == [1]`) | Keep `<= 15` tracked workers per account (`<= 14` recommended for recovery headroom; `10/account` default), abort any `ZOMBIE` turns via `NkpXw` first, and wait for a running task to finish before starting another. |
 | Sandbox OOM (`SIGKILL` / exit 137), `ENOSPC` / `lld SIGBUS` on `/working_dir`, or `"Blocking waiting for file lock on package cache"` | All sessions on one Gemini account (`u/i`) share **ONE `~7.8 GiB` RAM / `0 B` swap / `~15–20 GiB` `/working_dir` microVM**; running 15 uncoordinated `cargo` builds spawns 40–79 concurrent `rustc`s (`~1.0–1.5 GiB` + `2–4 GiB` disk each), and a naive shared `CARGO_TARGET_DIR` thrashes fingerprints across overlapping edits | (1) Source `scripts/sandbox_mbx_env.sh` from `ZedPL/zedc` (with `.mbx.toml` setting `share_workspace_root = true`, `share_out_dir = true`, `build_script_execution = true`): atomically installs static-musl **Mr. Boxington (`mbx` v2.2.0)** once per account VM under `/working_dir/.mbx/` (`SHA256`-verified), enables a shared content-addressed hardlink cache (`MBX_CACHE_DIR=/working_dir/.mbx/cache`, `MBX_SHARE_WORKSPACE_ROOT=true`, `MBX_RESTORE_HARDLINK=true`, `MBX_STORE_HARDLINK=true`, `MBX_CACHE_LINKS=true`, `MBX_CC=true`) so all 15 sibling checkouts keep isolated `build/cargo` dirs (zero fingerprint thrashing on overlapping edits!) while restoring all unchanged external + workspace crates via 0-byte hard links; (2) Let `mbx`'s Unix-socket machine-wide scheduler (`MBX_SCHEDULER=true`, `MBX_SCHEDULER_CPUS=2`, `MBX_SCHEDULER_MEMORY=3.5GiB`, `MBX_SCHEDULER_PRESSURE=true`, `MBX_SCHEDULER_TESTS=true`) admit cache hits immediately with zero lock wait while bounding real `rustc` misses + tests to `<= 3.5 GiB`, and run heavy `zedc check` calls via `zed_reserve_run 2GiB ...`; (3) Enforce tight automatic disk GC (`MBX_GC_MAX_TOTAL_SIZE=4GiB`, `MBX_GC_MIN_FREE_SIZE=4GiB`, `MBX_GC_INTERVAL=1m`, `MBX_INCREMENTAL=false`, `MBX_LEARNED_INCREMENTAL=false`), clean each checkout's own `build/`/`target/`/`*.profraw` before packaging `.zip`, and use canonical uniform low-RAM flags (`CARGO_INCREMENTAL=0`, `DEBUG=0`, `CGU=64/16`, `ZED_AOT_RT_LOW_MEM=1`, `ZED_AOT_RT_CACHE_DIR=/working_dir/.mbx/zed-aot-rt`, `-fuse-ld=lld -Wl,--threads=1`; NEVER `-C codegen-units=1` on dev/bench-test — increases peak LLVM RSS +28%), with automatic fallback to `flock /working_dir/.zed_cargo.lock` + shared `CARGO_TARGET_DIR` if `mbx` cannot be downloaded; (4) Keep `<= 8–10` heavy Rust-compiling workers active per account (mixing with lighter pure-Zed/C11/Lean/docs slots up to 15) and run daemon with `--zombie-mins 14 --zero-step-zombie-mins 5`. |
 | Dashboard status blurbs omit `/`, `-`, `.` (e.g., `crateszedzirsrcfactsrs`) | Google's backend thinking-step summarizer itself strips path punctuation before emitting `cand[37][1][i][6]` (identical in `[0][0]`, `[4][0][0][1][2]`, and `[6]`) | Expected upstream server behavior — neither `gemini_fleet_panel.js` nor `gemini_backend.py` modifies step text. |
+| All workers suddenly flash `WORKING -> UNKNOWN` and crawl back one-by-one | Dispatch-queue sync previously pushed bare `{acct, convId, name}` dicts (defaulting `kind` to `"UNKNOWN"`) with `liveUpdate: true`, which overwrote every card in `seedSessions` and forced a slow sequential poll | `push_state_to_panel` now always hydrates from `STATE_FILE["convs"]`, `seedSessions` refuses to overwrite known states with `UNKNOWN`, `updateSessionFromTurn` tolerates single transient glitches, and `pollAllSessions` skips recently pushed (`< 35s`) and `FREE` slots. |
 | Skill-sync invariant | Controller/panel fixes drift out of docs | Always sync every controller/panel bugfix or architectural change into `agent-browser-dev/` + `agent-browser-dev.md` and commit + push the skills repo. |
