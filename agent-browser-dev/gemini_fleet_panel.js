@@ -398,10 +398,17 @@
     persistState();
   }
 
+  const MAX_WORKERS_PER_ACCOUNT = 15; // Google hard server limit: 15 concurrent running tasks per account
+
   function addWorkerForAccount(acct) {
     const a = state.accounts[acct];
     if (!a || a.isDasher) return;
     const prevTarget = ensureTargetWorkers(acct);
+    if (prevTarget >= MAX_WORKERS_PER_ACCOUNT) {
+      addLog('warn', `u/${acct} is already at the hard limit of ${MAX_WORKERS_PER_ACCOUNT} workers per account.`);
+      renderAll();
+      return;
+    }
     a.targetWorkers = prevTarget + 1;
 
     // Case 1: If a worker is currently draining on this account, simply un-drain it!
@@ -1947,7 +1954,11 @@
                 el('button', {
                   className: 'zf-btn xs primary',
                   text: '+ worker',
-                  title: 'Increase provisioned workers for this account',
+                  disabled: target >= MAX_WORKERS_PER_ACCOUNT,
+                  title:
+                    target >= MAX_WORKERS_PER_ACCOUNT
+                      ? `At hard server limit (${MAX_WORKERS_PER_ACCOUNT} concurrent workers per account)`
+                      : `Increase provisioned workers for this account (max ${MAX_WORKERS_PER_ACCOUNT})`,
                   onClick: () => addWorkerForAccount(a.acct),
                 })
               )

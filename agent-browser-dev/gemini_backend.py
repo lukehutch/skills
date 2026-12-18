@@ -37,6 +37,7 @@ import time
 SESSION = os.environ.get("GEMINI_BROWSER_SESSION", "gemini-pool")
 DEFAULT_MODEL = os.environ.get("GEMINI_DEFAULT_MODEL", "4 Neon")
 DEFAULT_EFFORT = os.environ.get("GEMINI_DEFAULT_EFFORT", "high")
+MAX_WORKERS_PER_ACCOUNT = 15  # Google hard server limit: "You have too many tasks running (limit: 15)."
 
 # Verified stable GraphQL persisted-query defaults (auto-healed dynamically from live JS bundles
 # by stable operation name whenever Google deploys a new frontend build).
@@ -1194,9 +1195,17 @@ def backend_new_worker(
     model: str | None = DEFAULT_MODEL,
     effort: str | None = DEFAULT_EFFORT,
     register: bool = True,
+    force: bool = False,
 ) -> dict:
     """Create a brand-new Task (`FEATURE_MODE_REMY`) worker directly via GraphQL `executeSubscription`
     with zero tab opens, zero DOM clicks, and verified `4 Neon High` effort."""
+    if not force:
+        existing_on_acct = [s for s in load_sessions() if int(s.get("acct", -1)) == int(acct)]
+        if len(existing_on_acct) >= MAX_WORKERS_PER_ACCOUNT:
+            raise RuntimeError(
+                f"PER_ACCOUNT_WORKER_LIMIT: u/{acct} already has {len(existing_on_acct)} tracked workers "
+                f"(hard server limit: {MAX_WORKERS_PER_ACCOUNT} concurrent tasks per account; pass --force to override)."
+            )
     gate = check_hub_and_sorry_gate()
     if not gate.get("ok"):
         raise RuntimeError(f"HUB_GATE_BLOCKED: {json.dumps(gate)}")
@@ -1788,6 +1797,7 @@ def main() -> None:
     sp_nw.add_argument("--model", default=DEFAULT_MODEL)
     sp_nw.add_argument("--effort", default=DEFAULT_EFFORT)
     sp_nw.add_argument("--no-register", action="store_true")
+    sp_nw.add_argument("--force", action="store_true", help="Override the 15-worker per-account guard.")
 
     sp_w = sub.add_parser("watch", help="Direct backend watcher across all accounts & conversations.")
     sp_w.add_argument("--timeout", type=int, default=1800)
@@ -1894,7 +1904,7 @@ def main() -> None:
         txt = pathlib.Path(args.prompt_file).read_text() if args.prompt_file else str(args.text or "")
         if not txt.strip():
             raise SystemExit("Provide prompt text or --file")
-        print(json.dumps(backend_new_worker(args.acct, txt, name=args.name, model=args.model, effort=args.effort, register=not args.no_register), indent=2))
+        print(json.dumps(backend_new_worker(args.acct, txt, name=args.name, model=args.model, effort=args.effort, register=not args.no_register, force=args.force), indent=2))
     elif args.cmd == "watch":
         cmd_watch(args)
     elif args.cmd == "sync-panel":

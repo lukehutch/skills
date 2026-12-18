@@ -83,6 +83,10 @@ From **one single tab** on `https://gemini.google.com`, same-origin `fetch(..., 
    - Interleave `hNvQHb` polls **round-robin across accounts** (`u0[0], u1[0], ..., u8[0], u0[1], ...`), spaced `1600–1800ms` apart (`interval = 150–180s`), skipping already-acked `IDLE` sessions 3 of every 4 watcher cycles.
    - Chunk `agent-browser eval` scans into `<= 6`-item batches so no single `eval` ever approaches `agent-browser`'s ~25s CDP timeout.
    - Enforce **`>= 60s` per-account cooldown** on all interactive actions (prompt submission, approvals, new-session creation), interleaved round-robin across accounts.
+4. **Hard Per-Account Concurrency Limit (`15` Workers / Account):**
+   - Google enforces a hard server-side cap of **15 concurrent running Tasks per account** (`"You have too many tasks running (limit: 15). Please wait for some to complete before starting a new one."`).
+   - Every `candState == [1]` turn (`WORKING` + un-aborted `ZOMBIE`) counts against the 15-task cap, and every paused `DONE_APPROVAL` turn claims a slot the instant it is approved.
+   - Never provision or run more than **15 workers per account** (hard ceiling `15 × N_accounts`, e.g., `120` max across 8 accounts; prefer `<= 14/account` for 1-slot headroom on zombie aborts/approvals, or `10/account` = `80` default). Both `gemini_backend.py new-worker` and the Fleet Panel's `+ worker` button enforce `MAX_WORKERS_PER_ACCOUNT = 15`.
 
 ### Authoritative Worker State Classification
 
@@ -139,7 +143,7 @@ Instead of keeping 40 broken Gemini tabs open, the user opens **one single tab**
   - Each compact card shows: `u/<i>`, plan badge (`AI Ultra` vs `Workspace`), slim **5h** and **Wk** quota percentage bars (**reset countdowns shown ONLY when `> 90%`**; hover tooltip always shows exact reset time), `working · tracked` counts, and **`- worker` / `+ worker`** buttons.
   - **Graceful Worker Pool Sizing (`+ worker` / `- worker`):**
     - `- worker` decrements the account's `targetWorkers`. Finished (`IDLE` / `DONE+DL`) workers retire immediately; if tracked drops below active working workers, excess working slots get an amber **`Draining`** badge and stay live until they reach `DONE+DL` (or downloaded `IDLE`), at which point they retire automatically.
-    - `+ worker` un-drains a draining worker first, restores a retired slot if present, or provisions a fresh Gemini session and harvests its new `convId`.
+    - `+ worker` un-drains a draining worker first, restores a retired slot if present, or provisions a fresh Gemini session and harvests its new `convId`, capped at **`15` workers per account** (Google's hard concurrent-task limit).
     - Exposes `window.__ZED_FLEET_PANEL__.getProvisionedTargets()` for local tooling.
 - **Bottom Worker Grid (Clean Status Monitoring):**
   - Filter pills (`All`, `Working`, `Done+DL`, `Approval`, `Resume`, `Zombie`, `Idle`), Account dropdown, Search input, and Auto-Approve toggle.
@@ -264,4 +268,5 @@ Then uncheck remote debugging at `chrome://inspect/#remote-debugging` when finis
 | Worker stuck at `candState == [1]` for `>= 15m` (`ZOMBIE`) | Cloud sandbox OOM/timeout stranded turn in `[1]` without Stop button | Call `NkpXw` (`AbortGeneration`) to flip `[1] -> [2]` in 1 POST, then send `Continue` prompt. |
 | Worker paused with `"Gemini can't respond right now"`, `"Try again later."`, `"Restarting your session to resume"`, or stopped sandbox VM | Transient server hiccup or VM turn/timeout cap (`candState == [2]`, `0` zips) | Match in `RESUME_TAIL_RE` (on both `respTail` and `lastStep`) and auto-submit standard `Continue` prompt without resetting workspace. |
 | Panel card stays `DONE+DL` after local harvest | Local `gemini_backend.py` acked on disk without notifying panel tab | `mark_acked()` and `backend_download()` automatically post `{ type: 'ACK', acct, convId, respId, name }` on `BroadcastChannel('zed_fleet_sync_v1')`, flipping the card straight to **`IDLE`** with zero focus steal. |
+| `"You have too many tasks running (limit: 15)"` on `new-worker`, `prompt`, or `approve` | Hit Google's hard per-account ceiling of **15 concurrent running Tasks** (including un-aborted `ZOMBIE` turns in `candState == [1]`) | Keep `<= 15` tracked workers per account (`<= 14` recommended for recovery headroom; `10/account` default), abort any `ZOMBIE` turns via `NkpXw` first, and wait for a running task to finish before starting another. |
 | Skill-sync invariant | Controller/panel fixes drift out of docs | Always sync every controller/panel bugfix or architectural change into `agent-browser-dev/` + `agent-browser-dev.md` and commit + push the skills repo. |
