@@ -1,8 +1,9 @@
 # skills
 
-Claude Code skills and guides: council, cross-review, deep-code-review,
-colab-offload, latex-build, review, rigorous-textual-review, textual-compression, and
-WRITING_GOOD_RUST.md.
+Claude Code skills and guides: `agent-browser-dev` (with bundled direct-API fleet
+controller and single-tab visualizer under `agent-browser-dev/`), council, cross-review,
+deep-code-review, colab-offload, latex-build, review, rigorous-textual-review,
+textual-compression, and WRITING_GOOD_RUST.md.
 
 ## Gemini seats in cross-review: the `agy` wrapper
 

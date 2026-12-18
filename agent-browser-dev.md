@@ -11,6 +11,22 @@ This skill documents the **single-tab, direct-to-server** method for orchestrati
 
 Verified on `agent-browser 0.45.0` and Google Chrome `159` on Linux (X11).
 
+### Bundled Scripts (`agent-browser-dev/`)
+
+All executable scripts and the visualizer bundle live directly alongside this skill in [`agent-browser-dev/`](agent-browser-dev/):
+
+| File | Purpose |
+| :--- | :--- |
+| [`agent-browser-dev/gemini_backend.py`](agent-browser-dev/gemini_backend.py) | 100% zero-tab direct-to-server CLI controller (`scan`, `quota`, `prompt`, `prompt-batch`, `approve`, `new-worker`, `audit-effort`, `download`, `abort`, `ack`, `list-convs`, `sync-panel`, `watch`) using `executeSubscription` + pure Protobuf `x-goog-ext-525001261-bin` (`4 Neon High` / `THINKING_LEVEL_EXTENDED`), `SavedConversationPageQuery`, `UsagePageRefetchQuery`, and `batchexecute` RPCs. |
+| [`agent-browser-dev/gemini_panel.py`](agent-browser-dev/gemini_panel.py) | Injector & CLI (`inject`, `status`, `seed`, `eject`) that unwires Gemini Web's Angular UI on the single attached tab and mounts the Trusted-Types-safe Fleet Control Panel visualizer. |
+| [`agent-browser-dev/gemini_fleet_panel.js`](agent-browser-dev/gemini_fleet_panel.js) | Single-Tab Gemini Fleet Control Panel bundle (compact quota & worker-pool cards, `+ worker` / `- worker` zero-popup GraphQL provisioning and graceful draining, live status grid, `Inspect` modal, `BroadcastChannel` sync, and fail-closed CAPTCHA gate). |
+
+**Runtime State & Environment Variables (Never Stored Inside the Skill Repo):**
+- `GEMINI_FLEET_STATE_DIR` (default: `~/.cache/gemini-web-fleet`, mode `0700`): stores mutable local state (`gemini_backend_sessions.json`, `gemini_backend_state.json`, optional legacy `gemini_bus_roster.json`).
+- `GEMINI_BROWSER_SESSION` (default: `gemini-pool`): `agent-browser --session` name attached to Chrome.
+- `GEMINI_DEFAULT_MODEL` (default: `4 Neon`) and `GEMINI_DEFAULT_EFFORT` (default: `high` → `THINKING_LEVEL_EXTENDED`).
+- `GEMINI_CONTINUE_PROMPT` (optional): overrides the default autonomous `Continue` resume prompt.
+
 ---
 
 ## 1. Prerequisites & Safe Chrome Remote Debugging
@@ -90,7 +106,7 @@ From **one single tab** on `https://gemini.google.com`, same-origin `fetch(..., 
    - Gemini's Web UI hides the Thinking-level menu in `Task` (`FEATURE_MODE_REMY`) mode, silently submitting every Web UI Task turn at `THINKING_LEVEL_STANDARD` (Low).
    - Sending `x-goog-ext-525001261-bin` (field `15=3` `MODE_CATEGORY_PRO`, field `16=2` `THINKING_LEVEL_EXTENDED`) alongside `clientCapabilities: ["AST", "SIMPLIFIED_CONVERSATION_TURN_CONTRACT", "MULTI_MODE_PICKER", ...]` runs Tasks on server-verified **`"4 Neon High"` (`THINKING_LEVEL_EXTENDED`)**.
    - **Never** send `THINKING_LEVEL_DEEP_THINK` (`3`) for `4 Neon` (`MODE_CATEGORY_PRO`): Google's server silently clamps it down to `THINKING_LEVEL_STANDARD` (Low). Always verify `SavedConversationPageQuery` returns `thinkingLevel === "THINKING_LEVEL_EXTENDED"` and `modelAttributionName === "4 Neon High"` (`effortVerified: true`).
-   - Run `python3 "$SCRATCH/gemini_backend.py" audit-effort` anytime to verify zero active tasks are running at Low effort.
+   - Run `python3 agent-browser-dev/gemini_backend.py audit-effort` anytime to verify zero active tasks are running at Low effort.
 3. **Programmatic Zero-Tab Computer Use Approvals (With Strict Drive/Workspace Guard):**
    - Before approving any `DONE_APPROVAL` turn, fetch `SavedConversationPageQuery` and inspect `remyConfirmationCard` (`headerText`, `bodyText`, `groupedPrimaryActions`).
    - If `headerText`/`bodyText` mentions Google Drive / Workspace / Gmail / Calendar / Keep / Tasks / YouTube connectors (`DENY_CTX_RE`) → **REFUSE immediately** (never approve!).
@@ -98,13 +114,13 @@ From **one single tab** on `https://gemini.google.com`, same-origin `fetch(..., 
 4. **Zero-Tab Provisioning (`new-worker` / `+ worker`):**
    - Submit the initial readiness/task prompt via `executeSubscription` without `conversationContinuationIdentifiers`; harvest the newly assigned `convId` straight from the `ROUTED` stream frame (~2s) with zero popups or tabs.
 5. **Single Permanent Visualizer Tab:**
-   - Because `gemini_backend.py` never navigates the attached tab away from `/u/0/app`, mount the **Zed · Gemini Fleet Control Panel** directly on the attached `gemini-pool` tab via `python3 "$SCRATCH/gemini_panel.py" --session gemini-pool inject --seed --wait-secs 3` so the visualizer stays live and visible permanently!
+   - Because `gemini_backend.py` never navigates the attached tab away from `/u/0/app`, mount the **Gemini Fleet Control Panel** directly on the attached `gemini-pool` tab via `python3 agent-browser-dev/gemini_panel.py --session gemini-pool inject --seed --wait-secs 3` so the visualizer stays live and visible permanently!
 
 ---
 
 ## 3. Single-Tab Gemini Fleet Control Panel (Full UI Replacement)
 
-Instead of keeping 40 broken Gemini tabs open, the user opens **one single tab** on `https://gemini.google.com/u/0/app`, and we unwire and replace its entire Angular UI with our clean, zero-lag, dark telemetry dashboard (`gemini_fleet_panel.js`, injected via `gemini_panel.py`).
+Instead of keeping 40 broken Gemini tabs open, the user opens **one single tab** on `https://gemini.google.com/u/0/app`, and we unwire and replace its entire Angular UI with our clean, zero-lag, dark telemetry dashboard ([`agent-browser-dev/gemini_fleet_panel.js`](agent-browser-dev/gemini_fleet_panel.js), injected via [`agent-browser-dev/gemini_panel.py`](agent-browser-dev/gemini_panel.py)).
 
 ### Strict Browser Security & Lifecycle Design
 
@@ -114,7 +130,7 @@ Instead of keeping 40 broken Gemini tabs open, the user opens **one single tab**
    - Snapshot `window.WIZ_global_data` (`SNlM0e`, `cfb2h`, `FdrFJe`, `oPEP7c`, `W3Yyqf`) into `sessionStorage` BEFORE touching the DOM.
    - Clear all existing Angular/WebChannel `setTimeout`/`setInterval` IDs, remove `<chat-app-orchestrator>`, `<chat-app>`, and `.cdk-overlay-container`, hide stray body elements, and mount `#zed-fleet-root` over the full viewport (with a 1-click **Restore Gemini UI** button calling `location.reload()`).
 3. **Zero-Focus Injection Into Existing Approved Session:**
-   - Use `gemini_panel.py --session gemini-pool inject --target-url exact:https://gemini.google.com/u/0/app --seed --restore-tab` to locate the new tab by `tabId`/`targetId` inside the already-approved `gemini-pool` session (**zero `"Allow remote debugging?"` dialog!**), call `tab keep live` on it, pre-seed active sessions & acked `respId`s, inject `gemini_fleet_panel.js`, and restore the backend controller's handle on `u0`.
+   - Use `python3 agent-browser-dev/gemini_panel.py --session gemini-pool inject --seed --wait-secs 3` (or add `--target-url exact:https://gemini.google.com/u/0/app --restore-tab` if targeting another tab inside the already-approved `gemini-pool` session — **zero `"Allow remote debugging?"` dialog!**) to pre-seed active sessions & acked `respId`s and mount `agent-browser-dev/gemini_fleet_panel.js` permanently on the single attached tab.
 
 ### Panel UX Layout & Real-Time Sync
 
@@ -137,32 +153,43 @@ Instead of keeping 40 broken Gemini tabs open, the user opens **one single tab**
 
 ### Standard CLI Commands
 
+Set `FLEET_DIR` to the `agent-browser-dev/` directory next to this skill file (e.g., `FLEET_DIR=/path/to/skills/agent-browser-dev`):
+
 ```bash
-# 1. Inject / hot-swap the Single-Tab Fleet Control Panel into the user's open gemini.google.com tab
-python3 "$SCRATCH/gemini_panel.py" --session gemini-pool inject \
-  --target-url exact:https://gemini.google.com/u/0/app --seed --restore-tab
+# 1. Inject / hot-swap the Single-Tab Fleet Control Panel onto the attached gemini-pool tab
+python3 "$FLEET_DIR/gemini_panel.py" --session gemini-pool inject --seed --wait-secs 3
 
 # 2. Check live plan tiers, 5h/weekly/daily quotas, and exact reset times across accounts
-python3 "$SCRATCH/gemini_backend.py" quota 0 1 2 3 4 5 6 7 8
+python3 "$FLEET_DIR/gemini_backend.py" quota 0 1 2 3 4 5 6 7 8
 
 # 3. Scan all tracked workers gently round-robin in <=6-item chunks (zero tab switch!)
-python3 "$SCRATCH/gemini_backend.py" scan
+python3 "$FLEET_DIR/gemini_backend.py" scan
 
-# 4. Dispatch a prompt or round-robin multi-account batch (auto-broadcasts PROMPT_STARTED)
-python3 "$SCRATCH/gemini_backend.py" prompt u1_5 --continue
-python3 "$SCRATCH/gemini_backend.py" prompt-batch /tmp/jobs.json --stagger-s 6.0
+# 4. Audit server-recorded model & thinkingLevel across all tracked workers (confirm 0 Low-effort turns)
+python3 "$FLEET_DIR/gemini_backend.py" audit-effort
 
-# 5. Direct-download a completed .zip across any account (auto-broadcasts ACK -> IDLE)
-python3 "$SCRATCH/gemini_backend.py" download u3_4 /tmp/harvest_u3_4 --ack
+# 5. Provision a brand-new 4 Neon High Task worker via direct GraphQL API (zero tabs/popups!)
+python3 "$FLEET_DIR/gemini_backend.py" new-worker 0 --file /tmp/task_prompt.txt --model "4 Neon" --effort high
 
-# 6. Abort a confirmed zombie directly on the backend (NkpXw: [1] -> [2])
-python3 "$SCRATCH/gemini_backend.py" abort u0_3
+# 6. Dispatch a prompt, resume, or round-robin multi-account batch at 4 Neon High (zero tabs!)
+python3 "$FLEET_DIR/gemini_backend.py" prompt u1_5 --continue --model "4 Neon" --effort high
+python3 "$FLEET_DIR/gemini_backend.py" prompt-batch /tmp/jobs.json --stagger-s 1.5 --model "4 Neon" --effort high
 
-# 7. Run the background autonomous fleet watcher (auto-downloads, auto-approves, auto-resumes, auto-aborts zombies)
-python3 "$SCRATCH/gemini_backend.py" watch \
-  --timeout 3600 --interval 180 --spacing-ms 1800 \
+# 7. Programmatically approve safe Computer Use confirmation cards at 4 Neon High (refuses Drive connect!)
+python3 "$FLEET_DIR/gemini_backend.py" approve u2_7 u3_10 --model "4 Neon" --effort high
+
+# 8. Direct-download a completed .zip across any account (auto-broadcasts ACK -> IDLE)
+python3 "$FLEET_DIR/gemini_backend.py" download u3_4 /tmp/harvest_u3_4 --ack
+
+# 9. Abort a confirmed zombie directly on the backend (NkpXw: [1] -> [2])
+python3 "$FLEET_DIR/gemini_backend.py" abort u0_3
+
+# 10. Run the background autonomous fleet watcher (auto-downloads, auto-approves, auto-resumes at 4 Neon High, auto-aborts zombies)
+python3 "$FLEET_DIR/gemini_backend.py" watch \
+  --timeout 3600 --interval 90 --spacing-ms 900 \
   --zombie-mins 15 --zero-step-zombie-mins 8 \
-  --auto-abort-zombies --auto-approve --auto-resume --auto-download-dir /tmp
+  --auto-abort-zombies --auto-approve --auto-resume \
+  --auto-download-dir /tmp/fleet_dl --model "4 Neon" --effort high
 ```
 
 ---
@@ -237,4 +264,4 @@ Then uncheck remote debugging at `chrome://inspect/#remote-debugging` when finis
 | Worker stuck at `candState == [1]` for `>= 15m` (`ZOMBIE`) | Cloud sandbox OOM/timeout stranded turn in `[1]` without Stop button | Call `NkpXw` (`AbortGeneration`) to flip `[1] -> [2]` in 1 POST, then send `Continue` prompt. |
 | Worker paused with `"Gemini can't respond right now"`, `"Try again later."`, `"Restarting your session to resume"`, or stopped sandbox VM | Transient server hiccup or VM turn/timeout cap (`candState == [2]`, `0` zips) | Match in `RESUME_TAIL_RE` (on both `respTail` and `lastStep`) and auto-submit standard `Continue` prompt without resetting workspace. |
 | Panel card stays `DONE+DL` after local harvest | Local `gemini_backend.py` acked on disk without notifying panel tab | `mark_acked()` and `backend_download()` automatically post `{ type: 'ACK', acct, convId, respId, name }` on `BroadcastChannel('zed_fleet_sync_v1')`, flipping the card straight to **`IDLE`** with zero focus steal. |
-| Skill-sync invariant | Controller/panel fixes drift out of docs | Always sync every controller/panel bugfix or architectural change into `~/Work/skills/agent-browser-dev.md` and commit + push `~/Work/skills`. |
+| Skill-sync invariant | Controller/panel fixes drift out of docs | Always sync every controller/panel bugfix or architectural change into `agent-browser-dev/` + `agent-browser-dev.md` and commit + push the skills repo. |

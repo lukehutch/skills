@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.tmp
+gemini_bus_roster.json
+gemini_backend_sessions.json
+gemini_backend_state.json
