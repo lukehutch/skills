@@ -832,11 +832,19 @@ RESUME_TAIL_RE = re.compile(
 DEFAULT_CONTINUE_PROMPT = os.environ.get(
     "GEMINI_CONTINUE_PROMPT",
     "Continue right from your persisted workspace without resetting prior work. "
+    "LOW-RAM SHARED-VM BUILD PROTOCOL (CRITICAL — all sibling sessions on this account share ONE 7.8 GiB / 0-swap / 20 GiB VM): "
+    "(1) Delete any per-conversation `build/` or `target/` dirs immediately (`rm -rf build target /tmp/*target*`) to reclaim shared `/working_dir` space; "
+    "(2) Serialize EVERY `cargo` command with `flock /working_dir/.zed_cargo.lock env CARGO_TARGET_DIR=/working_dir/.zed_shared_target "
+    "ZED_AOT_RT_CACHE_DIR=/working_dir/.zed_shared_target/zed-aot-rt ZED_AOT_RT_LOW_MEM=1 CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 "
+    "CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_BENCH_TEST_DEBUG=0 "
+    "CARGO_PROFILE_DEV_CODEGEN_UNITS=64 CARGO_PROFILE_BENCH_TEST_CODEGEN_UNITS=16 "
+    "RUSTFLAGS='-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--threads=1' cargo ...` (NEVER use `-C codegen-units=1` on dev/bench-test — it spikes monolithic LLVM RSS; NEVER delete `/working_dir/.zed_shared_target`); "
+    "(3) For pure-Zed tasks, reuse `/working_dir/.zed_shared_bin/zedc` if present (or build `zedc` once under the lock and copy it there). "
     "Finish all remaining implementation, formatting, lint, test, coverage, and benchmark verification gates. "
     "AFTER all verification passes, run `git fetch origin && git rebase origin/main` (recording exact BASE_COMMIT); "
     "if there are any merge conflicts or colliding upstream edits, resolve them and re-run all verification gates "
     "until clean on latest origin/main with zero conflicts. "
-    "Then verify forward & reverse `git apply --check changes.patch` on a clean detached worktree, clean up temp/build dirs, "
+    "Then verify forward & reverse `git apply --check changes.patch` on a clean detached worktree, clean up only your own temp/per-workspace build dirs (keep `/working_dir/.zed_shared_target`), "
     "and output the downloadable .zip archive (`BASE_COMMIT.txt`, `changes.patch`, `REPORT.md`, `verification_logs.txt`, "
     "and any required coverage/benchmark summaries). Do NOT stop to ask for confirmation.",
 )
