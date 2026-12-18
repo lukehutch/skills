@@ -2281,19 +2281,53 @@
           renderAll();
         }
       } else if (m.type === 'PROMPT_STARTED') {
-        const key = `${Number(m.acct)}:${String(m.convId || '').replace(/^c_/, '')}`;
-        const s = state.sessions[key];
+        const acct = Number(m.acct);
+        const convId = String(m.convId || '').replace(/^c_/, '');
+        const key = `${acct}:${convId}`;
+        let s = state.sessions[key];
+        const nowTs = Math.floor(Date.now() / 1000);
+        if (!s && convId) {
+          s = {
+            acct,
+            convId,
+            name: String(m.name || `u${acct}_${convId.slice(0, 6)}`),
+            title: '',
+            kind: 'WORKING',
+            candState: [1],
+            respId: m.respId ? String(m.respId) : null,
+            stepCount: 0,
+            lastStep: 'Starting turn…',
+            steps: [],
+            respTail: '',
+            respFull: '',
+            dlUrls: [],
+            zipNames: [],
+            tsSec: nowTs,
+            lastChangeTs: nowTs,
+            firstSeenTs: nowTs,
+            lastPollTs: 0,
+            ackedRespId: null,
+            draining: false,
+          };
+          state.sessions[key] = s;
+          const accObj = state.accounts[acct];
+          if (accObj && !accObj.isDasher) {
+            accObj.targetWorkers = Math.max(Number(accObj.targetWorkers || 0), acctSessions(acct).length);
+          }
+        }
         if (s) {
           s.kind = 'WORKING';
           s.candState = [1];
           if (m.respId) s.respId = String(m.respId);
           s.stepCount = 0;
           s.lastStep = 'Starting turn…';
-          s.lastChangeTs = Math.floor(Date.now() / 1000);
+          s.lastChangeTs = nowTs;
           persistState();
           addLog('info', `Worker ${s.name} (u/${s.acct}) started new turn.`);
           renderAll();
         }
+      } else if ((m.type === 'SYNC_SESSIONS' || m.type === 'zed_fleet_sync') && Array.isArray(m.sessions)) {
+        window.__ZED_FLEET_PANEL__?.seedSessions(m.sessions);
       }
     };
   } catch (_) {}
@@ -2382,10 +2416,13 @@
           if (it.lastStep && !state.sessions[key].lastStep) state.sessions[key].lastStep = String(it.lastStep);
         }
       }
-      // Initialize targetWorkers to match seeded count for any account without an explicit target
+      // Sync targetWorkers upward to match seeded count whenever headless backend scales out
       for (const a of Object.values(state.accounts)) {
-        if (!a.isDasher && typeof a.targetWorkers !== 'number') {
-          a.targetWorkers = acctSessions(a.acct).length;
+        if (!a.isDasher) {
+          const cnt = acctSessions(a.acct).length;
+          if (typeof a.targetWorkers !== 'number' || cnt > a.targetWorkers) {
+            a.targetWorkers = cnt;
+          }
         }
       }
       persistState();

@@ -1660,7 +1660,45 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 print(json.dumps({"event": "hub_blocked_requires_user", "cycle": cycle, "resumed": resumed}, indent=2), flush=True)
                 return
 
-        # 2. Check actionable completions (DONE+DL or DONE_WAIT) after draining approvals/resumes
+        # 2. Recover confirmed zombies BEFORE returning on actionable downloads so frequent
+        #    completions never starve zombie recovery! (Cap auto-restarts at 2 per conversation.)
+        zombies = [r for r in enriched if r["kind"] == "ZOMBIE"]
+        aborted_z_log: list[dict] = []
+        resumed_z_log: list[dict] = []
+        stuck_repeat: list[dict] = []
+        if zombies:
+            stuck_repeat = [z for z in zombies if zombie_restarts.get(z["name"], 0) >= 2]
+            eligible_z = [z for z in zombies if zombie_restarts.get(z["name"], 0) < 2]
+            if args.auto_abort_zombies and eligible_z:
+                batch_z = []
+                for z in eligible_z:
+                    if z["acct"] not in used_nav_accts and len(batch_z) < 8:
+                        batch_z.append(z)
+                        used_nav_accts.add(z["acct"])
+                if not batch_z and not auto_resumed_log:
+                    batch_z = eligible_z[:4]
+                for z in batch_z:
+                    ares = backend_abort(z, resp_id=z.get("respId"), verify=True)
+                    aborted_z_log.append({"name": z["name"], "acct": z["acct"], "convId": z["convId"], "abort": ares})
+                    time.sleep(0.8)
+                if args.auto_resume and batch_z:
+                    ok_z = [z for z, a in zip(batch_z, aborted_z_log) if a["abort"].get("ok")]
+                    if ok_z:
+                        for z in ok_z:
+                            zombie_restarts[z["name"]] = zombie_restarts.get(z["name"], 0) + 1
+                        resumed_z_log = backend_prompt_batch(
+                            [(z, DEFAULT_CONTINUE_PROMPT) for z in ok_z],
+                            stagger_s=1.5,
+                            return_home=True,
+                            model=args.model,
+                            effort=args.effort,
+                        )
+                        print(f"BACKEND_ZOMBIE_RESUMED cycle={cycle} count={len(resumed_z_log)} results={json.dumps(resumed_z_log)}", file=sys.stderr, flush=True)
+                        if any(x.get("blocked") for x in resumed_z_log):
+                            print(json.dumps({"event": "hub_blocked_requires_user", "cycle": cycle, "resumed": resumed_z_log}, indent=2), flush=True)
+                            return
+
+        # 3. Check actionable completions (DONE+DL or DONE_WAIT) after draining approvals/resumes/zombies
         actionable = [
             r for r in enriched
             if r["kind"] in ("DONE+DL", "DONE_WAIT")
@@ -1674,50 +1712,12 @@ def cmd_watch(args: argparse.Namespace) -> None:
                     if r["kind"] == "DONE+DL":
                         ddir = os.path.join(args.auto_download_dir, f"harvest_{r['name']}")
                         downloads.append(backend_download(r, ddir, ack=False))
-            print(json.dumps({"event": "actionable", "cycle": cycle, "items": actionable, "downloads": downloads, "auto_approved": auto_approved_log, "auto_resumed": auto_resumed_log}, indent=2), flush=True)
+            print(json.dumps({"event": "actionable", "cycle": cycle, "items": actionable, "downloads": downloads, "auto_approved": auto_approved_log, "auto_resumed": auto_resumed_log, "auto_zombies_resumed": resumed_z_log}, indent=2), flush=True)
             return
 
-        # 3. Check confirmed zombies (cap auto-restarts at 2 per conversation; independent budget across distinct accounts)
-        zombies = [r for r in enriched if r["kind"] == "ZOMBIE"]
-        if zombies:
-            aborted = []
-            resumed_z = []
-            stuck_repeat = [z for z in zombies if zombie_restarts.get(z["name"], 0) >= 2]
-            eligible_z = [z for z in zombies if zombie_restarts.get(z["name"], 0) < 2]
-            if args.auto_abort_zombies and eligible_z:
-                batch_z = []
-                for z in eligible_z:
-                    if z["acct"] not in used_nav_accts and len(batch_z) < 4:
-                        batch_z.append(z)
-                        used_nav_accts.add(z["acct"])
-                if not batch_z and not auto_resumed_log:
-                    batch_z = eligible_z[:2]
-                for z in batch_z:
-                    ares = backend_abort(z, resp_id=z.get("respId"), verify=True)
-                    aborted.append({"name": z["name"], "acct": z["acct"], "convId": z["convId"], "abort": ares})
-                    time.sleep(1.0)
-                if args.auto_resume and batch_z:
-                    ok_z = [z for z, a in zip(batch_z, aborted) if a["abort"].get("ok")]
-                    if ok_z:
-                        for z in ok_z:
-                            zombie_restarts[z["name"]] = zombie_restarts.get(z["name"], 0) + 1
-                        resumed_z = backend_prompt_batch(
-                            [(z, DEFAULT_CONTINUE_PROMPT) for z in ok_z],
-                            stagger_s=2.0,
-                            return_home=True,
-                            model=args.model,
-                            effort=args.effort,
-                        )
-                        print(f"BACKEND_ZOMBIE_RESUMED cycle={cycle} results={json.dumps(resumed_z)}", file=sys.stderr, flush=True)
-                        if any(x.get("blocked") for x in resumed_z):
-                            print(json.dumps({"event": "hub_blocked_requires_user", "cycle": cycle, "resumed": resumed_z}, indent=2), flush=True)
-                            return
-                        if not stuck_repeat:
-                            time.sleep(min(25.0 if pending_same_acct_resumes else args.interval, max(1.0, deadline - time.time())))
-                            continue
-            if stuck_repeat or not args.auto_abort_zombies:
-                print(json.dumps({"event": "zombies", "cycle": cycle, "zombies": stuck_repeat or zombies, "aborted": aborted, "resumed": resumed_z}, indent=2), flush=True)
-                return
+        if zombies and (stuck_repeat or not args.auto_abort_zombies):
+            print(json.dumps({"event": "zombies", "cycle": cycle, "zombies": stuck_repeat or zombies, "aborted": aborted_z_log, "resumed": resumed_z_log}, indent=2), flush=True)
+            return
 
         # 4. Zero-tab API mode: no worker tabs exist, so no modal clicks are ever needed.
 
