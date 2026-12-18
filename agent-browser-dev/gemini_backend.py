@@ -26,6 +26,7 @@ Why this replaces all DOM/tab automation:
 
 import argparse
 import base64
+import fcntl
 import json
 import os
 import pathlib
@@ -366,6 +367,7 @@ STATE_DIR = pathlib.Path(
 ROSTER_FILE = STATE_DIR / "gemini_bus_roster.json"
 SESSIONS_FILE = STATE_DIR / "gemini_backend_sessions.json"
 STATE_FILE = STATE_DIR / "gemini_backend_state.json"
+POOL_LOCK_FILE = STATE_DIR / "gemini_pool.lock"
 
 
 def _ensure_state_dir() -> None:
@@ -377,15 +379,21 @@ def _ensure_state_dir() -> None:
 
 
 def ab_eval(js: str, timeout: int = 45, retries: int = 2) -> object:
+    _ensure_state_dir()
     last_err: Exception | None = None
     for attempt in range(retries + 1):
         try:
-            raw = subprocess.check_output(
-                ["agent-browser", "--session", SESSION, "eval", js],
-                text=True,
-                stderr=subprocess.STDOUT,
-                timeout=timeout,
-            ).strip()
+            with open(POOL_LOCK_FILE, "a+") as lock_f:
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+                try:
+                    raw = subprocess.check_output(
+                        ["agent-browser", "--session", SESSION, "eval", js],
+                        text=True,
+                        stderr=subprocess.STDOUT,
+                        timeout=timeout,
+                    ).strip()
+                finally:
+                    fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
             val = json.loads(raw)
             if isinstance(val, str) and (val.startswith("{") or val.startswith("[")):
                 try:
@@ -1566,30 +1574,159 @@ def ensure_u0_hub_alive() -> None:
     return
 
 
+def push_state_to_panel(
+    rows: list[dict],
+    *,
+    force_target: bool = False,
+    replace: bool = False,
+) -> dict:
+    """Push authoritative live backend worker state directly into the Fleet Control Panel tab."""
+    if not rows:
+        return {"ok": True, "pushed": 0}
+    st = load_state()
+    acked = st.get("acked", {})
+    payload = []
+    for r in rows:
+        key = f"{r['acct']}:{r['convId']}"
+        ack_entry = acked.get(key)
+        ack_rid = ack_entry.get("respId") if isinstance(ack_entry, dict) else (ack_entry if isinstance(ack_entry, str) else None)
+        payload.append(
+            {
+                "acct": int(r["acct"]),
+                "convId": str(r["convId"]),
+                "name": str(r["name"]),
+                "kind": str(r.get("kind") or "UNKNOWN"),
+                "candState": r.get("candState"),
+                "respId": r.get("respId"),
+                "stepCount": int(r.get("stepCount") or 0),
+                "lastStep": str(r.get("lastStep") or "")[:120],
+                "respTail": str(r.get("respTail") or "")[:240],
+                "dlUrls": list(r.get("dlUrls") or []),
+                "zipNames": list(r.get("zipNames") or [])[:6],
+                "lastChangeTs": r.get("lastChangeTs"),
+                "ackedRespId": ack_rid,
+            }
+        )
+    js = f"""(() => {{
+      const sessions = {json.dumps(payload)};
+      const opts = {{ forceTarget: {json.dumps(force_target)}, replace: {json.dumps(replace)}, liveUpdate: true }};
+      let direct = null;
+      try {{
+        if (window.__ZED_FLEET_PANEL__?.seedSessions) {{
+          direct = window.__ZED_FLEET_PANEL__.seedSessions(sessions, opts);
+        }}
+      }} catch (e) {{ direct = {{ err: String(e) }}; }}
+      try {{
+        const ch = new BroadcastChannel('zed_fleet_sync_v1');
+        ch.postMessage({{ type: 'SYNC_STATE', sessions, forceTarget: opts.forceTarget, replace: opts.replace, liveUpdate: true }});
+        ch.close();
+      }} catch (_) {{}}
+      return JSON.stringify({{ ok: true, pushed: sessions.length, direct }});
+    }})()"""
+    try:
+        res = ab_eval(js, timeout=20, retries=1)
+        return res if isinstance(res, dict) else {"ok": True, "pushed": len(payload)}
+    except Exception as exc:
+        return {"ok": False, "err": str(exc)}
+
+
+def drain_dispatch_queue(
+    dispatch_dir: str,
+    *,
+    default_model: str,
+    default_effort: str,
+) -> list[dict]:
+    """Process any queued ack / prompt-batch / sync-panel JSON job files atomically inside the daemon."""
+    if not dispatch_dir:
+        return []
+    qdir = pathlib.Path(dispatch_dir).expanduser()
+    if not qdir.exists():
+        return []
+    done_dir = qdir / "done"
+    done_dir.mkdir(parents=True, exist_ok=True)
+    processed: list[dict] = []
+    for jf in sorted(qdir.glob("*.json")):
+        try:
+            spec = json.loads(jf.read_text())
+        except Exception as exc:
+            print(f"DISPATCH_QUEUE_BAD_JSON file={jf.name}: {exc}", file=sys.stderr, flush=True)
+            continue
+        out: dict = {"file": jf.name, "ts": int(time.time())}
+        try:
+            ack_targets = spec.get("ack") or []
+            if ack_targets:
+                targets = [resolve_target(t) for t in ack_targets]
+                scan = backend_scan(targets, spacing_ms=120)
+                acked = []
+                for r in scan:
+                    if r.get("respId"):
+                        mark_acked(r["acct"], r["convId"], r["respId"], r["name"])
+                        acked.append({"name": r["name"], "respId": r["respId"]})
+                out["acked"] = acked
+            prompts = spec.get("prompts") or []
+            if prompts:
+                jobs = []
+                for entry in prompts:
+                    tgt = resolve_target(entry["target"])
+                    if entry.get("continue"):
+                        text = DEFAULT_CONTINUE_PROMPT
+                    elif entry.get("file"):
+                        text = pathlib.Path(entry["file"]).read_text()
+                    else:
+                        text = str(entry["text"])
+                    jobs.append((tgt, text, entry.get("model", default_model), entry.get("effort", default_effort)))
+                out["prompted"] = backend_prompt_batch(
+                    jobs,
+                    stagger_s=float(spec.get("stagger_s", 1.1)),
+                    return_home=True,
+                    model=default_model,
+                    effort=default_effort,
+                )
+            if spec.get("sync_panel"):
+                out["sync_panel"] = push_state_to_panel(
+                    [{"acct": s["acct"], "convId": s["convId"], "name": s["name"]} for s in load_tracked_conversations()],
+                    force_target=True,
+                    replace=True,
+                )
+            out["ok"] = True
+        except Exception as exc:
+            out["ok"] = False
+            out["err"] = str(exc)
+        (done_dir / f"{jf.stem}.result.json").write_text(json.dumps(out, indent=2) + "\n")
+        jf.replace(done_dir / jf.name)
+        print(f"DISPATCH_QUEUE_DONE file={jf.name} ok={out.get('ok')} acked={len(out.get('acked') or [])} prompted={len(out.get('prompted') or [])}", file=sys.stderr, flush=True)
+        processed.append(out)
+    return processed
+
+
 def cmd_watch(args: argparse.Namespace) -> None:
-    deadline = time.time() + args.timeout
+    daemon_mode = bool(getattr(args, "daemon", False))
+    events_jsonl = str(getattr(args, "events_jsonl", "") or "")
+    dispatch_dir = str(getattr(args, "dispatch_dir", "") or "")
+    auto_resume_wait = bool(getattr(args, "auto_resume_wait", False))
+    deadline = float("inf") if daemon_mode else (time.time() + args.timeout)
     cycle = 0
     zombie_restarts: dict[str, int] = {}
+    last_progress: dict[str, tuple[str | None, int]] = {}
+    downloaded_keys: set[tuple[str, str]] = set()
     while time.time() < deadline:
         cycle += 1
         gate = check_hub_and_sorry_gate()
         if not gate.get("ok"):
-            print(
-                json.dumps(
-                    {
-                        "event": "hub_blocked_requires_user",
-                        "cycle": cycle,
-                        "gate": gate,
-                    },
-                    indent=2,
-                ),
-                flush=True,
-            )
+            ev = {"event": "hub_blocked_requires_user", "cycle": cycle, "gate": gate}
+            print(json.dumps(ev, indent=2), flush=True)
+            if events_jsonl:
+                with open(events_jsonl, "a") as ef:
+                    ef.write(json.dumps(ev) + "\n")
+            if daemon_mode:
+                time.sleep(30.0)
+                continue
             return
         ensure_u0_hub_alive()
+        if dispatch_dir:
+            drain_dispatch_queue(dispatch_dir, default_model=args.model, default_effort=args.effort)
         try:
             all_items = load_tracked_conversations()
-            # Only re-check already-acked DONE_ACKED idle tabs every 4th cycle to keep RPS minimal
             st = load_state()
             convs = st.get("convs", {})
             if cycle > 1 and cycle % 4 != 1:
@@ -1608,79 +1745,111 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 zombie_mins=args.zombie_mins,
                 zero_step_zombie_mins=args.zero_step_zombie_mins,
             )
+            # Reset zombie restart counter whenever a worker genuinely advances turn/steps
+            for r in enriched:
+                cur_sig = (r.get("respId"), int(r.get("stepCount") or 0))
+                prev_sig = last_progress.get(r["name"])
+                if prev_sig is not None and prev_sig != cur_sig and r["kind"] == "LIVE":
+                    zombie_restarts[r["name"]] = 0
+                last_progress[r["name"]] = cur_sig
         except Exception as exc:
             msg = str(exc)
             if not isinstance(exc, subprocess.TimeoutExpired) and (
                 "HUB_GATE_BLOCKED" in msg or "SORRY_REDIRECT" in msg
             ):
-                print(json.dumps({"event": "hub_blocked_requires_user", "cycle": cycle, "error": msg}, indent=2), flush=True)
+                ev = {"event": "hub_blocked_requires_user", "cycle": cycle, "error": msg}
+                print(json.dumps(ev, indent=2), flush=True)
+                if events_jsonl:
+                    with open(events_jsonl, "a") as ef:
+                        ef.write(json.dumps(ev) + "\n")
+                if daemon_mode:
+                    time.sleep(30.0)
+                    continue
                 return
             print(f"BACKEND_SCAN_ERR cycle={cycle}: {exc}", file=sys.stderr, flush=True)
-            time.sleep(min(args.interval, max(1.0, deadline - time.time())))
+            time.sleep(min(args.interval, max(1.0, deadline - time.time()) if not daemon_mode else args.interval))
             continue
 
-        # 1. Immediately handle approvals and DONE_RESUME workers across ALL distinct accounts
-        #    (up to 1 per distinct account per cycle, gently staggered) BEFORE returning on DONE+DL,
-        #    so rapid harvest bursts never starve workers waiting for "Continue".
+        # 1. Immediately clear ALL pending approvals (round-robin staggered across accounts)
         approvals = [r for r in enriched if r["kind"] == "DONE_APPROVAL"]
         auto_approved_log = []
-        used_nav_accts: set[int] = set()
         if approvals and (args.auto_approve or args.auto_resume):
-            picked_ap = approvals[:16]
-            for r in picked_ap:
-                used_nav_accts.add(r["acct"])
-            approved = backend_approve_batch(picked_ap, stagger_s=1.5, return_home=True, model=args.model, effort=args.effort)
+            picked_ap = approvals[:48]
+            approved = backend_approve_batch(picked_ap, stagger_s=1.0, return_home=True, model=args.model, effort=args.effort)
             auto_approved_log = approved
+            for ap in approved:
+                if ap.get("ok"):
+                    for r in enriched:
+                        if r["name"] == ap["name"]:
+                            r["kind"] = "LIVE"
+                            r["respId"] = (ap.get("send") or {}).get("reqId") or r.get("respId")
+                            r["lastStep"] = "Approved — running…"
             print(f"BACKEND_AUTO_APPROVED cycle={cycle} count={len(approved)} pending={len(approvals)-len(picked_ap)} results={json.dumps(approved)}", file=sys.stderr, flush=True)
             if any(x.get("blocked") for x in approved):
-                print(json.dumps({"event": "hub_blocked_requires_user", "cycle": cycle, "approved": approved}, indent=2), flush=True)
-                return
+                ev = {"event": "hub_blocked_requires_user", "cycle": cycle, "approved": approved}
+                print(json.dumps(ev, indent=2), flush=True)
+                if not daemon_mode:
+                    return
 
-        resumes = [r for r in enriched if r["kind"] == "DONE_RESUME"]
+        # 2. Immediately clear ALL DONE_RESUME (and optional empty-zip DONE_WAIT) workers
+        resumes = [
+            r for r in enriched
+            if r["kind"] == "DONE_RESUME"
+            or (auto_resume_wait and r["kind"] == "DONE_WAIT" and not (r.get("dlUrls") or []))
+        ]
         pending_same_acct_resumes = 0
         auto_resumed_log = []
         if resumes and args.auto_resume:
-            # Spread across ALL accounts (backend_prompt_batch round-robin interleaves by account and
-            # enforces per-account cooldown), prioritizing oldest-waiting workers up to 16 per cycle.
             resumes.sort(key=lambda r: (-int(r.get("ageSecs") or 0), r["acct"], r["name"]))
-            picked_rs = resumes[:16]
-            for r in picked_rs:
-                used_nav_accts.add(r["acct"])
+            picked_rs = resumes[:48]
             pending_same_acct_resumes = max(0, len(resumes) - len(picked_rs))
             resumed = backend_prompt_batch(
                 [(r, DEFAULT_CONTINUE_PROMPT) for r in picked_rs],
-                stagger_s=1.5,
+                stagger_s=1.0,
                 return_home=True,
                 model=args.model,
                 effort=args.effort,
             )
             auto_resumed_log = resumed
+            for rs in resumed:
+                if rs.get("ok"):
+                    for r in enriched:
+                        if r["name"] == rs["name"]:
+                            r["kind"] = "LIVE"
+                            r["respId"] = (rs.get("send") or {}).get("reqId") or r.get("respId")
+                            r["lastStep"] = "Resumed — running…"
             print(f"BACKEND_AUTO_RESUMED cycle={cycle} count={len(resumed)} pending={pending_same_acct_resumes} results={json.dumps(resumed)}", file=sys.stderr, flush=True)
             if any(x.get("blocked") for x in resumed):
-                print(json.dumps({"event": "hub_blocked_requires_user", "cycle": cycle, "resumed": resumed}, indent=2), flush=True)
-                return
+                ev = {"event": "hub_blocked_requires_user", "cycle": cycle, "resumed": resumed}
+                print(json.dumps(ev, indent=2), flush=True)
+                if not daemon_mode:
+                    return
 
-        # 2. Recover confirmed zombies BEFORE returning on actionable downloads so frequent
-        #    completions never starve zombie recovery! (Cap auto-restarts at 2 per conversation.)
+        # 3. Recover ALL eligible zombies (NOT blocked by resumes/approvals on the same account!)
         zombies = [r for r in enriched if r["kind"] == "ZOMBIE"]
         aborted_z_log: list[dict] = []
         resumed_z_log: list[dict] = []
         stuck_repeat: list[dict] = []
         if zombies:
-            stuck_repeat = [z for z in zombies if zombie_restarts.get(z["name"], 0) >= 2]
-            eligible_z = [z for z in zombies if zombie_restarts.get(z["name"], 0) < 2]
+            stuck_repeat = [z for z in zombies if zombie_restarts.get(z["name"], 0) >= 3]
+            eligible_z = [z for z in zombies if zombie_restarts.get(z["name"], 0) < 3]
             if args.auto_abort_zombies and eligible_z:
-                batch_z = []
+                # Round-robin interleave zombies across accounts so no account gets burst-aborted
+                by_a: dict[int, list[dict]] = {}
                 for z in eligible_z:
-                    if z["acct"] not in used_nav_accts and len(batch_z) < 8:
-                        batch_z.append(z)
-                        used_nav_accts.add(z["acct"])
-                if not batch_z and not auto_resumed_log:
-                    batch_z = eligible_z[:4]
+                    by_a.setdefault(z["acct"], []).append(z)
+                batch_z: list[dict] = []
+                while by_a and len(batch_z) < 24:
+                    for a in sorted(list(by_a.keys())):
+                        batch_z.append(by_a[a].pop(0))
+                        if not by_a[a]:
+                            del by_a[a]
+                        if len(batch_z) >= 24:
+                            break
                 for z in batch_z:
                     ares = backend_abort(z, resp_id=z.get("respId"), verify=True)
                     aborted_z_log.append({"name": z["name"], "acct": z["acct"], "convId": z["convId"], "abort": ares})
-                    time.sleep(0.8)
+                    time.sleep(0.5)
                 if args.auto_resume and batch_z:
                     ok_z = [z for z, a in zip(batch_z, aborted_z_log) if a["abort"].get("ok")]
                     if ok_z:
@@ -1688,20 +1857,33 @@ def cmd_watch(args: argparse.Namespace) -> None:
                             zombie_restarts[z["name"]] = zombie_restarts.get(z["name"], 0) + 1
                         resumed_z_log = backend_prompt_batch(
                             [(z, DEFAULT_CONTINUE_PROMPT) for z in ok_z],
-                            stagger_s=1.5,
+                            stagger_s=1.0,
                             return_home=True,
                             model=args.model,
                             effort=args.effort,
                         )
-                        print(f"BACKEND_ZOMBIE_RESUMED cycle={cycle} count={len(resumed_z_log)} results={json.dumps(resumed_z_log)}", file=sys.stderr, flush=True)
+                        for rz in resumed_z_log:
+                            if rz.get("ok"):
+                                for r in enriched:
+                                    if r["name"] == rz["name"]:
+                                        r["kind"] = "LIVE"
+                                        r["respId"] = (rz.get("send") or {}).get("reqId") or r.get("respId")
+                                        r["lastStep"] = "Recovered from zombie — running…"
+                        print(f"BACKEND_ZOMBIE_RESUMED cycle={cycle} count={len(resumed_z_log)} pending={len(eligible_z)-len(batch_z)} results={json.dumps(resumed_z_log)}", file=sys.stderr, flush=True)
                         if any(x.get("blocked") for x in resumed_z_log):
-                            print(json.dumps({"event": "hub_blocked_requires_user", "cycle": cycle, "resumed": resumed_z_log}, indent=2), flush=True)
-                            return
+                            ev = {"event": "hub_blocked_requires_user", "cycle": cycle, "resumed": resumed_z_log}
+                            print(json.dumps(ev, indent=2), flush=True)
+                            if not daemon_mode:
+                                return
 
-        # 3. Check actionable completions (DONE+DL or DONE_WAIT) after draining approvals/resumes/zombies
+        # Push updated live state directly to the Fleet Control Panel UI on every cycle
+        push_state_to_panel(enriched, force_target=(cycle == 1), replace=(cycle == 1 and len(enriched) == len(all_items)))
+
+        # 4. Handle actionable completions (DONE+DL or remaining DONE_WAIT)
         actionable = [
             r for r in enriched
-            if r["kind"] in ("DONE+DL", "DONE_WAIT")
+            if r["kind"] == "DONE+DL"
+            or (r["kind"] == "DONE_WAIT" and not (auto_resume_wait and args.auto_resume and not (r.get("dlUrls") or [])))
             or (r["kind"] == "DONE_RESUME" and not args.auto_resume)
             or (r["kind"] == "DONE_APPROVAL" and not (args.auto_approve or args.auto_resume))
         ]
@@ -1710,28 +1892,63 @@ def cmd_watch(args: argparse.Namespace) -> None:
             if args.auto_download_dir:
                 for r in actionable:
                     if r["kind"] == "DONE+DL":
+                        dkey = (r["name"], str(r.get("respId") or ""))
+                        if daemon_mode and dkey in downloaded_keys:
+                            continue
                         ddir = os.path.join(args.auto_download_dir, f"harvest_{r['name']}")
-                        downloads.append(backend_download(r, ddir, ack=False))
-            print(json.dumps({"event": "actionable", "cycle": cycle, "items": actionable, "downloads": downloads, "auto_approved": auto_approved_log, "auto_resumed": auto_resumed_log, "auto_zombies_resumed": resumed_z_log}, indent=2), flush=True)
-            return
+                        dl = backend_download(r, ddir, ack=False)
+                        if dl.get("ok"):
+                            downloaded_keys.add(dkey)
+                        downloads.append(dl)
+            ev = {
+                "event": "actionable",
+                "ts": int(time.time()),
+                "cycle": cycle,
+                "items": actionable,
+                "downloads": downloads,
+                "auto_approved": auto_approved_log,
+                "auto_resumed": auto_resumed_log,
+                "auto_zombies_resumed": resumed_z_log,
+            }
+            if daemon_mode:
+                if downloads and events_jsonl:
+                    pathlib.Path(events_jsonl).parent.mkdir(parents=True, exist_ok=True)
+                    with open(events_jsonl, "a") as ef:
+                        ef.write(json.dumps({"ts": ev["ts"], "cycle": cycle, "downloads": downloads, "items": [{"name": it["name"], "kind": it["kind"], "respId": it.get("respId"), "zipNames": it.get("zipNames"), "respTail": (it.get("respTail") or "")[:200]} for it in actionable]}) + "\n")
+                if downloads:
+                    print(f"DAEMON_DOWNLOADS cycle={cycle} count={len(downloads)} files={[d.get('dest') for d in downloads]}", file=sys.stderr, flush=True)
+            else:
+                print(json.dumps(ev, indent=2), flush=True)
+                return
 
-        if zombies and (stuck_repeat or not args.auto_abort_zombies):
+        if not daemon_mode and zombies and (stuck_repeat or not args.auto_abort_zombies):
             print(json.dumps({"event": "zombies", "cycle": cycle, "zombies": stuck_repeat or zombies, "aborted": aborted_z_log, "resumed": resumed_z_log}, indent=2), flush=True)
             return
-
-        # 4. Zero-tab API mode: no worker tabs exist, so no modal clicks are ever needed.
 
         counts = {}
         for r in enriched:
             counts[r["kind"]] = counts.get(r["kind"], 0) + 1
-        print(f"BACKEND_HEARTBEAT cycle={cycle} total={len(enriched)} counts={counts} pending_resumes={pending_same_acct_resumes}", file=sys.stderr, flush=True)
-        # If multiple DONE_RESUME workers existed on the same account, loop back in 25s (safe per-account spacing)
-        # instead of waiting the full --interval so no worker sits waiting on RESUME!
-        eff_interval = 25.0 if (pending_same_acct_resumes > 0 or len(approvals) > len(auto_approved_log)) else float(args.interval)
-        sleep_s = min(eff_interval, max(1.0, deadline - time.time()))
+        print(f"BACKEND_HEARTBEAT cycle={cycle} total={len(enriched)} counts={counts} pending_resumes={pending_same_acct_resumes} stuck_zombies={len(stuck_repeat)}", file=sys.stderr, flush=True)
+        has_more_work = pending_same_acct_resumes > 0 or len(approvals) > len(auto_approved_log) or (len(zombies) > len(resumed_z_log) + len(stuck_repeat))
+        eff_interval = 10.0 if has_more_work else float(args.interval)
+        sleep_s = eff_interval if daemon_mode else min(eff_interval, max(1.0, deadline - time.time()))
         if sleep_s <= 0:
             break
-        time.sleep(sleep_s)
+        # During sleep, wake every 2s to drain queued dispatch jobs in near-realtime!
+        sleep_end = time.time() + sleep_s
+        while time.time() < sleep_end:
+            if dispatch_dir:
+                did = drain_dispatch_queue(dispatch_dir, default_model=args.model, default_effort=args.effort)
+                if did:
+                    push_state_to_panel(
+                        [{"acct": s["acct"], "convId": s["convId"], "name": s["name"]} for s in load_tracked_conversations()],
+                        force_target=False,
+                        replace=False,
+                    )
+            rem = sleep_end - time.time()
+            if rem <= 0:
+                break
+            time.sleep(min(2.0, rem))
 
     print(json.dumps({"event": "timeout", "cycles": cycle}), flush=True)
 
@@ -1808,7 +2025,11 @@ def main() -> None:
     sp_w.add_argument("--auto-abort-zombies", action="store_true")
     sp_w.add_argument("--auto-approve", action="store_true")
     sp_w.add_argument("--auto-resume", action="store_true")
+    sp_w.add_argument("--auto-resume-wait", action="store_true", help="Also auto-resume empty-zip DONE_WAIT workers.")
     sp_w.add_argument("--auto-download-dir", default="")
+    sp_w.add_argument("--daemon", action="store_true", help="Run continuously without exiting on downloads.")
+    sp_w.add_argument("--events-jsonl", default="", help="Append JSONL download/blocker events to this file in --daemon mode.")
+    sp_w.add_argument("--dispatch-dir", default="", help="Poll this directory for queued ack/prompt-batch JSON jobs in --daemon mode.")
     sp_w.add_argument("--model", default=DEFAULT_MODEL, help="Default model for auto-resumes (default: 4 Neon)")
     sp_w.add_argument("--effort", default=DEFAULT_EFFORT, help="Default effort for auto-resumes (default: xhigh)")
 

@@ -210,8 +210,8 @@
     logs: [],
     settings: {
       quotaIntervalSec: saved.settings?.quotaIntervalSec ?? 300,
-      pollIntervalSec: saved.settings?.pollIntervalSec ?? 180,
-      spacingMs: saved.settings?.spacingMs ?? 1000,
+      pollIntervalSec: Math.min(saved.settings?.pollIntervalSec ?? 45, 60),
+      spacingMs: saved.settings?.spacingMs ?? 800,
       zombieMins: saved.settings?.zombieMins ?? 15,
       zeroStepZombieMins: saved.settings?.zeroStepZombieMins ?? 8,
       autoApprove: false,
@@ -2326,8 +2326,12 @@
           addLog('info', `Worker ${s.name} (u/${s.acct}) started new turn.`);
           renderAll();
         }
-      } else if ((m.type === 'SYNC_SESSIONS' || m.type === 'zed_fleet_sync') && Array.isArray(m.sessions)) {
-        window.__ZED_FLEET_PANEL__?.seedSessions(m.sessions);
+      } else if ((m.type === 'SYNC_SESSIONS' || m.type === 'SYNC_STATE' || m.type === 'zed_fleet_sync') && Array.isArray(m.sessions)) {
+        window.__ZED_FLEET_PANEL__?.seedSessions(m.sessions, {
+          forceTarget: !!m.forceTarget,
+          replace: !!m.replace,
+          liveUpdate: m.type === 'SYNC_STATE' || !!m.liveUpdate,
+        });
       }
     };
   } catch (_) {}
@@ -2363,20 +2367,30 @@
       }
       return out;
     },
-    seedSessions: (items) => {
+    seedSessions: (items, opts = {}) => {
       let added = 0;
+      const incomingKeys = new Set();
+      const nowSec = Math.floor(Date.now() / 1000);
       for (const it of items || []) {
         const acct = Number(it.acct);
         const convId = String(it.convId || '').replace(/^c_/, '');
         if (!convId) continue;
         const key = `${acct}:${convId}`;
+        incomingKeys.add(key);
+        const rawKind = String(it.kind || 'UNKNOWN');
+        const mappedKind =
+          rawKind === 'LIVE' ? 'WORKING'
+          : rawKind === 'DONE_ACKED' ? 'IDLE'
+          : rawKind === 'DONE_APPROVAL' ? 'APPROVAL'
+          : rawKind === 'DONE_RESUME' ? 'RESUME'
+          : rawKind;
         if (!state.sessions[key]) {
           state.sessions[key] = {
             acct,
             convId,
             name: String(it.name || `u${acct}_${convId.slice(0, 6)}`),
             title: String(it.title || ''),
-            kind: String(it.kind || 'UNKNOWN'),
+            kind: mappedKind,
             candState: it.candState || null,
             respId: it.respId || null,
             stepCount: Number(it.stepCount || 0),
@@ -2387,42 +2401,48 @@
             dlUrls: Array.isArray(it.dlUrls) ? it.dlUrls : [],
             zipNames: Array.isArray(it.zipNames) ? it.zipNames : [],
             tsSec: it.tsSec || null,
-            lastChangeTs: Number(it.lastChangeTs || Math.floor(Date.now() / 1000)),
-            firstSeenTs: Number(it.firstSeenTs || Math.floor(Date.now() / 1000)),
-            lastPollTs: Number(it.lastPollTs || 0),
+            lastChangeTs: Number(it.lastChangeTs || nowSec),
+            firstSeenTs: Number(it.firstSeenTs || nowSec),
+            lastPollTs: Number(it.lastPollTs || nowSec),
             ackedRespId: it.ackedRespId || null,
             draining: false,
           };
           added++;
         } else {
-          if (it.name) state.sessions[key].name = String(it.name);
+          const s = state.sessions[key];
+          s.draining = false;
+          if (it.name) s.name = String(it.name);
           if (it.ackedRespId) {
-            state.sessions[key].ackedRespId = String(it.ackedRespId);
-            if (
-              state.sessions[key].kind === 'DONE+DL' &&
-              (!state.sessions[key].respId || state.sessions[key].respId === String(it.ackedRespId))
-            ) {
-              state.sessions[key].kind = 'IDLE';
-            }
+            s.ackedRespId = String(it.ackedRespId);
           }
-          if (it.kind === 'WORKING' && state.sessions[key].kind === 'ZOMBIE' && it.respId && it.respId !== state.sessions[key].respId) {
-            state.sessions[key].kind = 'WORKING';
-            state.sessions[key].respId = String(it.respId);
-            state.sessions[key].stepCount = Number(it.stepCount || 0);
-            state.sessions[key].lastStep = String(it.lastStep || '');
-            state.sessions[key].lastChangeTs = Number(it.lastChangeTs || Math.floor(Date.now() / 1000));
+          if (opts?.liveUpdate || (mappedKind && mappedKind !== 'UNKNOWN')) {
+            const isAcked = s.ackedRespId && it.respId && String(it.respId) === String(s.ackedRespId);
+            s.kind = (mappedKind === 'DONE+DL' && isAcked) ? 'IDLE' : mappedKind;
+            if (it.respId) s.respId = String(it.respId);
+            if (it.candState !== undefined && it.candState !== null) s.candState = it.candState;
+            if (typeof it.stepCount === 'number') s.stepCount = it.stepCount;
+            if (typeof it.lastStep === 'string' && it.lastStep) s.lastStep = it.lastStep;
+            if (typeof it.respTail === 'string' && it.respTail) s.respTail = it.respTail;
+            if (Array.isArray(it.dlUrls)) s.dlUrls = it.dlUrls;
+            if (Array.isArray(it.zipNames)) s.zipNames = it.zipNames;
+            if (it.lastChangeTs) s.lastChangeTs = Number(it.lastChangeTs);
+            s.lastPollTs = nowSec;
           }
-          if (it.kind && state.sessions[key].kind === 'UNKNOWN') state.sessions[key].kind = String(it.kind);
-          if (it.lastStep && !state.sessions[key].lastStep) state.sessions[key].lastStep = String(it.lastStep);
         }
       }
-      // Sync targetWorkers upward to match seeded count whenever headless backend scales out
+      if (opts?.replace && incomingKeys.size > 0) {
+        for (const k of Object.keys(state.sessions)) {
+          if (!incomingKeys.has(k)) delete state.sessions[k];
+        }
+      }
+      // Sync targetWorkers to match seeded/authoritative count and clear draining on active accounts
       for (const a of Object.values(state.accounts)) {
         if (!a.isDasher) {
           const cnt = acctSessions(a.acct).length;
-          if (typeof a.targetWorkers !== 'number' || cnt > a.targetWorkers) {
+          if (opts?.forceTarget || typeof a.targetWorkers !== 'number' || cnt > a.targetWorkers) {
             a.targetWorkers = cnt;
           }
+          for (const s of acctSessions(a.acct)) s.draining = false;
         }
       }
       persistState();
@@ -2445,7 +2465,11 @@
   };
 
   if (Array.isArray(window.__ZED_FLEET_SEED__) && window.__ZED_FLEET_SEED__.length) {
-    window.__ZED_FLEET_PANEL__.seedSessions(window.__ZED_FLEET_SEED__);
+    window.__ZED_FLEET_PANEL__.seedSessions(window.__ZED_FLEET_SEED__, {
+      forceTarget: true,
+      replace: true,
+      liveUpdate: true,
+    });
     delete window.__ZED_FLEET_SEED__;
   }
 
