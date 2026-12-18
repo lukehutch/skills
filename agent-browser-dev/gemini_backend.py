@@ -742,7 +742,7 @@ def backend_scan(items: list[dict] | None = None, spacing_ms: int = 1200) -> lis
           respLen: respText.length,
           stepCount,
           lastStep: lastStep.slice(0, 120),
-          respTail: respText.slice(-240).replace(/\\s+/g, ' '),
+          respTail: respText.slice(-500).replace(/\\s+/g, ' '),
           dlUrls,
           zipNames: zipNames.slice(0, 6),
         }});
