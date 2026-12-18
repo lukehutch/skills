@@ -1961,7 +1961,7 @@ def backend_claim_and_start(
     stagger_s: float = 1.5,
     model: str | None = DEFAULT_MODEL,
     effort: str | None = DEFAULT_EFFORT,
-    max_active_per_acct: int = 14,
+    max_active_per_acct: int = 15,
 ) -> list[dict]:
     """Atomically claim unnamed FREE worker slots for `project`, prepend `# Project: <project>`,
     start fresh Gemini sessions, and bind them exclusively to `project`."""
@@ -2371,7 +2371,7 @@ def drain_dispatch_queue(
                     stagger_s=float(spec.get("stagger_s", 1.5)),
                     model=default_model,
                     effort=default_effort,
-                    max_active_per_acct=int(spec.get("max_active_per_acct", 14)),
+                    max_active_per_acct=int(spec.get("max_active_per_acct", 15)),
                 )
             prompts = spec.get("prompts") or []
             if prompts:
@@ -2740,7 +2740,7 @@ def main() -> None:
     sp_cl.add_argument("jobs_json", help="Path to JSON file listing [{text|file, acct?, name?, model?, effort?}]")
     sp_cl.add_argument("--project", default=None)
     sp_cl.add_argument("--stagger-s", type=float, default=1.5)
-    sp_cl.add_argument("--max-active-per-acct", type=int, default=14)
+    sp_cl.add_argument("--max-active-per-acct", type=int, default=15)
     sp_cl.add_argument("--model", default=DEFAULT_MODEL)
     sp_cl.add_argument("--effort", default=DEFAULT_EFFORT)
 
