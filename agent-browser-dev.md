@@ -322,13 +322,17 @@ Instead of keeping 40 broken Gemini tabs open, the user opens **one single tab**
 
 ### Panel UX Layout & Real-Time Sync
 
-- **Top Account Strip (Compact Quota & Pool Cards):**
+- **Top Account Strip (Lane A — Gemini Web UI Compact Quota & Pool Cards):**
   - Auto-discovers all logged-in `/u/0/`..`/u/K/` accounts via `UsagePageRefetchQuery` (stopping automatically when `/u/K/` aliases `/u/0/`).
   - Each compact card shows: `u/<i>`, plan badge (`AI Ultra` vs `Workspace`), slim **5h** and **Wk** quota percentage bars (**reset countdowns shown ONLY when `> 90%`**; hover tooltip always shows exact reset time), `working · tracked` counts, and **`- worker` / `+ worker`** buttons.
   - **Graceful Worker Pool Sizing (`+ worker` / `- worker`):**
     - `- worker` decrements the account's `targetWorkers`. Finished (`IDLE` / `DONE+DL`) workers retire immediately; if tracked drops below active working workers, excess working slots get an amber **`Draining`** badge and stay live until they reach `DONE+DL` (or downloaded `IDLE`), at which point they retire automatically.
     - `+ worker` un-drains a draining worker first, restores a retired slot if present, or provisions a fresh Gemini session and harvests its new `convId`, capped at **`15` workers per account** (Google's hard concurrent-task limit).
     - Exposes `window.__ZED_FLEET_PANEL__.getProvisionedTargets()` for local tooling.
+- **Multi-Resource Strip (Parallel LLM Lanes B1/B2 & Colab Compute Offload):**
+  - Renders 4 compact cards directly below Lane A: **`pi · Gemini API Keys`** (`~/.env` packed `api0..api<n-1>`, Lane B1), **`pi · 3P Ultra OAuth`** (`g0..g<n-1>`, Lane B1), **`agy CLI · Multi-Account`** (`g0..g<n-1>` Gemini weekly % remaining + `HELD`/`ACTIVE` Lane B2 badge), and **`Colab · High-Mem Compute`** (`g0..g<n-1>` CU balances + active/max `hm` VMs, Non-PMU).
+  - Displays a clickable **`⚠ N Setup Gap(s)`** modal with 1-click Copy buttons for every missing/expired account's exact login command.
+  - Seeded automatically on `gemini_panel.py inject --seed` and live-updated without focus steal via `gemini_panel.py sync-resources` / `fleet_resources.py survey --push-panel` (`BroadcastChannel` `RESOURCES_UPDATE`).
 - **Bottom Worker Grid (Clean Status Monitoring & Project Badges):**
   - Filter pills (`All`, `Working`, `Done+DL`, `Approval`, `Resume`, `Zombie`, `Idle`, **`Free`**), Account dropdown, **Project dropdown** (`All Projects`, `Unnamed / Free`, per-project), Search input (matches worker, project, status), and Auto-Approve toggle.
   - **Per-worker Project Badge:** Each active worker's summary box displays a color-coded `<projName>` badge beside its name; when a worker is released/closed (`FREE`, no active session), **the project badge is immediately removed** and the card shows `"No active session — available to claim"`.

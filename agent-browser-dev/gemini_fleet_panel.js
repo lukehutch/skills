@@ -238,6 +238,7 @@
     accounts: saved.accounts || {},          // acct -> { acct, email, gaiaId, tier, planLabel, isDasher, hasPools, pools, targetWorkers, lastQuotaTs }
     sessions: saved.sessions || {},          // `${acct}:${convId}` -> { acct, convId, name, title, kind, candState, respId, stepCount, lastStep, steps, respTail, respFull, dlUrls, zipNames, tsSec, lastChangeTs, firstSeenTs, lastPollTs, ackedRespId, draining }
     retiredSessions: saved.retiredSessions || {}, // acct -> [ { acct, convId, name, title } ]
+    resources: saved.resources || null,      // multi-resource snapshot from fleet_resources.py survey (LLM Lanes B1/B2 + Colab compute)
     logs: [],
     settings: {
       quotaIntervalSec: saved.settings?.quotaIntervalSec ?? 300,
@@ -272,6 +273,7 @@
     lastQuotaPollTs: saved.lastQuotaPollTs || 0,
     lastSessionPollTs: saved.lastSessionPollTs || 0,
     drawerKey: null,
+    showGapsModal: false,
     runnerWin: null,
     destroyed: false,
     timers: [],
@@ -330,6 +332,7 @@
           accounts: state.accounts,
           sessions: slimSessions,
           retiredSessions: state.retiredSessions,
+          resources: state.resources,
           settings: {
             quotaIntervalSec: state.settings.quotaIntervalSec,
             pollIntervalSec: state.settings.pollIntervalSec,
@@ -1835,6 +1838,100 @@
       color: #cbd5e1;
       margin: 0;
     }
+    .zf-res-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(265px, 1fr));
+      gap: 7px;
+    }
+    .zf-res-card {
+      background: #111827;
+      border: 1px solid #1e293b;
+      border-radius: 8px;
+      padding: 7px 9px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .zf-res-card.compute {
+      border-color: #1e3a5f;
+      background: linear-gradient(180deg, #0f1b2d 0%, #111827 100%);
+    }
+    .zf-res-hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .zf-res-title {
+      font-size: 11.5px;
+      font-weight: 700;
+      color: #e2e8f0;
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .zf-lane-tag {
+      font-size: 9.5px;
+      font-weight: 700;
+      padding: 1px 5px;
+      border-radius: 4px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      background: #1e293b;
+      color: #93c5fd;
+    }
+    .zf-lane-tag.b1 { background: rgba(16,185,129,0.16); color: #34d399; border: 1px solid rgba(16,185,129,0.35); }
+    .zf-lane-tag.b2-held { background: rgba(100,116,139,0.18); color: #94a3b8; border: 1px solid rgba(100,116,139,0.35); }
+    .zf-lane-tag.b2-active { background: rgba(245,158,11,0.18); color: #fbbf24; border: 1px solid rgba(245,158,11,0.4); }
+    .zf-lane-tag.compute { background: rgba(56,189,248,0.16); color: #38bdf8; border: 1px solid rgba(56,189,248,0.35); }
+    .zf-res-sub {
+      font-size: 10px;
+      color: #94a3b8;
+    }
+    .zf-res-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+    .zf-rchip {
+      font-size: 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      padding: 2px 6px;
+      border-radius: 5px;
+      border: 1px solid #334155;
+      background: #0b1220;
+      color: #cbd5e1;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .zf-rchip.ok { border-color: rgba(16,185,129,0.45); color: #6ee7b7; background: rgba(16,185,129,0.09); }
+    .zf-rchip.warn { border-color: rgba(245,158,11,0.5); color: #fcd34d; background: rgba(245,158,11,0.10); }
+    .zf-rchip.miss { border-color: rgba(239,68,68,0.5); color: #fca5a5; background: rgba(239,68,68,0.10); }
+    .zf-rchip.dim { border-color: #1e293b; color: #64748b; background: #0f172a; }
+    .zf-rchip.cu { border-color: rgba(56,189,248,0.45); color: #7dd3fc; background: rgba(56,189,248,0.09); }
+    .zf-rchip.cu-busy { border-color: rgba(34,197,94,0.55); color: #86efac; background: rgba(34,197,94,0.14); }
+    .zf-gap-btn {
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid rgba(245,158,11,0.55);
+      background: rgba(245,158,11,0.14);
+      color: #fcd34d;
+      cursor: pointer;
+    }
+    .zf-gap-btn:hover { background: rgba(245,158,11,0.24); }
+    .zf-gap-item {
+      background: #0b0f17;
+      border: 1px solid #1e293b;
+      border-radius: 6px;
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
   `;
 
   // =========================================================================
@@ -1847,6 +1944,8 @@
 
   const topbarEl = el('div', { className: 'zf-topbar' });
   const acctGridEl = el('div', { className: 'zf-acct-grid' });
+  const resGridEl = el('div', { className: 'zf-res-grid' });
+  const resMetaEl = el('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', fontSize: '10.5px', color: '#64748b' } });
   const controlsBarEl = el('div', { className: 'zf-controls-bar' });
   const sessGridEl = el('div', { className: 'zf-sess-grid' });
   const logPanelEl = el('div', { className: 'zf-log-panel' });
@@ -1861,10 +1960,21 @@
       el(
         'div',
         { className: 'zf-section-hdr' },
-        el('div', { className: 'zf-section-title', text: 'Accounts · Quota & Worker Pool' }),
+        el('div', { className: 'zf-section-title', text: 'Lane A (Always On) · Gemini Web UI Accounts & Worker Pool' }),
         el('div', { id: 'zf-quota-age', style: { fontSize: '10.5px', color: '#64748b' } })
       ),
       acctGridEl
+    ),
+    el(
+      'section',
+      {},
+      el(
+        'div',
+        { className: 'zf-section-hdr' },
+        el('div', { className: 'zf-section-title', text: 'Parallel LLM Lanes (B1: pi API + pi OAuth -> B2: agy CLI) & Compute Offload (Colab)' }),
+        resMetaEl
+      ),
+      resGridEl
     ),
     el(
       'section',
@@ -2333,6 +2443,47 @@
       return;
     }
 
+    if (state.showGapsModal && state.resources) {
+      const gaps = Array.isArray(state.resources.setupGaps) ? state.resources.setupGaps : [];
+      const overlay = el(
+        'div',
+        { className: 'zf-overlay', onClick: (e) => { if (e.target === overlay) { state.showGapsModal = false; renderModals(); } } },
+        el(
+          'div',
+          { className: 'zf-modal' },
+          el(
+            'div',
+            { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' } },
+            el('div', { style: { fontSize: '14px', fontWeight: 700, color: '#fcd34d' }, text: `Multi-Resource Setup Gaps (${gaps.length})` }),
+            el('button', { className: 'zf-btn xs', text: 'Close', onClick: () => { state.showGapsModal = false; renderModals(); } })
+          ),
+          ...(gaps.length === 0
+            ? [el('div', { style: { color: '#6ee7b7', fontSize: '12px' }, text: 'All Ultra accounts are configured across every LLM and Compute resource.' })]
+            : gaps.map((g) =>
+                el(
+                  'div',
+                  { className: 'zf-gap-item' },
+                  el(
+                    'div',
+                    { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' } },
+                    el('span', { style: { fontSize: '11.5px', fontWeight: 700, color: '#e2e8f0' }, text: `[${g.service || '?'}] ${g.profile ? g.profile + ' — ' : ''}${g.reason || ''}` }),
+                    el('button', {
+                      className: 'zf-btn xs',
+                      text: 'Copy Cmd',
+                      onClick: () => {
+                        try { navigator.clipboard.writeText(String(g.command || '')); addLog('ok', `Copied login command for ${g.service}${g.profile ? ' ' + g.profile : ''}`); } catch (_) {}
+                      },
+                    })
+                  ),
+                  el('pre', { className: 'zf-pre', style: { maxHeight: '72px' }, text: String(g.command || '') })
+                )
+              ))
+        )
+      );
+      modalLayerEl.appendChild(overlay);
+      return;
+    }
+
     if (state.drawerKey && state.sessions[state.drawerKey]) {
       const s = state.sessions[state.drawerKey];
       const stepsText = (s.steps || []).map((st) => `${st.idx}. ${st.title}`).join('\n') || '(no thinking steps recorded)';
@@ -2371,9 +2522,181 @@
     }
   }
 
+  function shortProf(name) {
+    const s = String(name || '');
+    return s.replace(/^gemini/i, 'g');
+  }
+
+  function formatCu(cu) {
+    if (cu == null || Number.isNaN(Number(cu))) return '?';
+    const n = Number(cu);
+    return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : `${Math.round(n)}`;
+  }
+
+  function renderResources() {
+    clearNode(resGridEl);
+    clearNode(resMetaEl);
+    const res = state.resources;
+    if (!res) {
+      resMetaEl.appendChild(el('span', { text: 'No multi-resource survey seeded yet — run fleet_resources.py survey --push-panel' }));
+      resGridEl.appendChild(
+        el('div', { className: 'zf-res-card' }, el('div', { className: 'zf-res-sub', text: 'Waiting for pi API / pi OAuth / agy CLI / Colab snapshot…' }))
+      );
+      return;
+    }
+
+    const ps = res.prioritySummary || {};
+    const targetN = Number(res.targetUltraCount || 0);
+    const expectedProfs = Array.isArray(res.expectedProfiles) ? res.expectedProfiles : [];
+    const gaps = Array.isArray(res.setupGaps) ? res.setupGaps : [];
+    if (res.ts) {
+      const ageSec = Math.max(0, Math.floor(Date.now() / 1000) - Number(res.ts));
+      resMetaEl.appendChild(el('span', { text: `surveyed ${fmtDur(ageSec)} ago` }));
+    }
+    if (gaps.length > 0) {
+      resMetaEl.appendChild(
+        el('button', {
+          className: 'zf-gap-btn',
+          text: `⚠ ${gaps.length} Setup Gap${gaps.length === 1 ? '' : 's'}`,
+          onClick: () => { state.showGapsModal = true; renderModals(); },
+        })
+      );
+    } else {
+      resMetaEl.appendChild(el('span', { style: { color: '#34d399', fontWeight: 600 }, text: '✓ All resources synced' }));
+    }
+
+    // 1. pi Gemini API Keys (~/.env GOOGLE_GEMINI_API_KEY_0..n-1) — Lane B1
+    const apiSlots = Array.isArray(res.piApiEnvSlots) ? res.piApiEnvSlots : [];
+    const apiReadyCount = apiSlots.filter((s) => s.ready && !s.cooledDown).length;
+    const apiChips = el('div', { className: 'zf-res-chips' });
+    for (const s of apiSlots) {
+      const cls = s.cooledDown ? 'warn' : 'ok';
+      const lbl = s.cooledDown ? `${s.slot} (${Math.ceil((s.cooldownSec || 0) / 60)}m)` : s.slot;
+      apiChips.appendChild(el('span', { className: `zf-rchip ${cls}`, title: `${s.envVar} (${s.source || '~/.env'}) — ${s.cooledDown ? 'cooldown' : 'READY'}`, text: lbl }));
+    }
+    for (let i = apiSlots.length; i < targetN; i++) {
+      apiChips.appendChild(el('span', { className: 'zf-rchip miss', title: `Missing GOOGLE_GEMINI_API_KEY_${i} in ~/.env ($100/mo AI Studio promo)`, text: `api${i} ✕` }));
+    }
+    resGridEl.appendChild(
+      el(
+        'div',
+        { className: 'zf-res-card' },
+        el(
+          'div',
+          { className: 'zf-res-hdr' },
+          el('div', { className: 'zf-res-title' }, el('span', { text: 'pi · Gemini API Keys' }), el('span', { className: 'zf-lane-tag b1', text: 'Lane B1' })),
+          el('span', { className: 'zf-res-sub', text: `${apiReadyCount}/${targetN || apiSlots.length} READY · $100/mo ea` })
+        ),
+        apiChips
+      )
+    );
+
+    // 2. pi 3P Ultra OAuth (google-ai-ultra) — Lane B1
+    const piList = Array.isArray(res.pi) ? res.pi : [];
+    const piBy = Object.fromEntries(piList.map((p) => [p.profile, p]));
+    const oauthReadyCount = piList.filter((p) => p.oauthReady && !p.oauthCooledDown).length;
+    const oauthChips = el('div', { className: 'zf-res-chips' });
+    for (const prof of expectedProfs.length ? expectedProfs : piList.map((p) => p.profile)) {
+      const p = piBy[prof];
+      if (!p || !p.oauthReady) {
+        oauthChips.appendChild(el('span', { className: 'zf-rchip miss', title: `${prof}: OAuth missing/expired (7-day Google AI Ultra OAuth)`, text: `${shortProf(prof)} ✕` }));
+      } else if (p.oauthCooledDown) {
+        oauthChips.appendChild(el('span', { className: 'zf-rchip warn', title: `${prof}: cooldown (${p.oauthCooldownSec}s)`, text: `${shortProf(prof)} ⏳` }));
+      } else {
+        oauthChips.appendChild(el('span', { className: 'zf-rchip ok', title: `${prof}: google-ai-ultra OAuth READY ($100/mo × 12mo separate 3P pool)`, text: `${shortProf(prof)} ✓` }));
+      }
+    }
+    resGridEl.appendChild(
+      el(
+        'div',
+        { className: 'zf-res-card' },
+        el(
+          'div',
+          { className: 'zf-res-hdr' },
+          el('div', { className: 'zf-res-title' }, el('span', { text: 'pi · 3P Ultra OAuth' }), el('span', { className: 'zf-lane-tag b1', text: 'Lane B1' })),
+          el('span', { className: 'zf-res-sub', text: `${oauthReadyCount}/${targetN || piList.length} READY · $100/mo × 12m` })
+        ),
+        oauthChips
+      )
+    );
+
+    // 3. agy CLI Multi-Account — Lane B2 (parallel w/ Web UI after B1 exhausted)
+    const agyList = Array.isArray(res.agy) ? res.agy : [];
+    const agyBy = Object.fromEntries(agyList.map((a) => [a.profile, a]));
+    const agyActive = Boolean(ps.tier3_agyAllowedNow);
+    const agyQuotaCount = agyList.filter((a) => a.hasGeminiQuota).length;
+    const agyChips = el('div', { className: 'zf-res-chips' });
+    for (const prof of expectedProfs.length ? expectedProfs : agyList.map((a) => a.profile)) {
+      const a = agyBy[prof];
+      if (!a || !a.signedIn) {
+        agyChips.appendChild(el('span', { className: 'zf-rchip miss', title: `${prof}: agy CLI not signed in`, text: `${shortProf(prof)} ✕` }));
+      } else {
+        const wk = a.weeklyRemainingPct;
+        const cls = wk == null ? 'ok' : wk >= 50 ? 'ok' : wk > 0 ? 'warn' : 'dim';
+        const wkTxt = wk == null ? '?' : `${Math.round(wk)}%`;
+        const tip = `${prof} (${a.email || '?'}) · Gemini wk=${wkTxt} · 5h=${a.fiveHourRemainingPct == null ? 'disabled' : Math.round(a.fiveHourRemainingPct) + '%'}${a.weeklyReset ? ' · reset ' + a.weeklyReset : ''}`;
+        agyChips.appendChild(el('span', { className: `zf-rchip ${cls}`, title: tip, text: `${shortProf(prof)} ${wkTxt}` }));
+      }
+    }
+    resGridEl.appendChild(
+      el(
+        'div',
+        { className: 'zf-res-card' },
+        el(
+          'div',
+          { className: 'zf-res-hdr' },
+          el(
+            'div',
+            { className: 'zf-res-title' },
+            el('span', { text: 'agy CLI · Multi-Account' }),
+            el('span', { className: `zf-lane-tag ${agyActive ? 'b2-active' : 'b2-held'}`, text: agyActive ? 'Lane B2 · ACTIVE' : 'Lane B2 · HELD' })
+          ),
+          el('span', { className: 'zf-res-sub', text: `${agyQuotaCount}/${targetN || agyList.length} w/ Gemini wk` })
+        ),
+        agyChips
+      )
+    );
+
+    // 4. Multi-Account Google Colab High-Mem Farm (Non-PMU Compute Offload)
+    const colabList = Array.isArray(res.colab) ? res.colab : [];
+    const colabBy = Object.fromEntries(colabList.map((c) => [c.profile, c]));
+    const totalActiveVms = colabList.reduce((acc, c) => acc + (Number(c.activeVms) || 0), 0);
+    const maxHmVms = Number(ps.colabMaxHighMemVms || colabList.filter((c) => c.hasAdc).length * 5);
+    const totalCu = Number(ps.colabTotalComputeUnits || 0);
+    const colabChips = el('div', { className: 'zf-res-chips' });
+    for (const prof of expectedProfs.length ? expectedProfs : colabList.map((c) => c.profile)) {
+      const c = colabBy[prof];
+      if (!c || !c.hasAdc) {
+        colabChips.appendChild(el('span', { className: 'zf-rchip miss', title: `${prof}: Colab ADC login missing — click Setup Gaps for command`, text: `${shortProf(prof)} NO ADC` }));
+      } else if (c.liveErr) {
+        colabChips.appendChild(el('span', { className: 'zf-rchip warn', title: `${prof}: ${c.liveErr}`, text: `${shortProf(prof)} ERR` }));
+      } else {
+        const act = Number(c.activeVms || 0);
+        const maxv = Number(c.maxHmVms || 5);
+        const cls = act > 0 ? 'cu-busy' : 'cu';
+        const tip = `${prof}${c.email ? ' (' + c.email + ')' : ''} · ${Number(c.balanceUnits || 0).toFixed(1)} CU · ${act}/${maxv} hm VMs · rate ${c.usageRatePerHr || 0}/hr`;
+        colabChips.appendChild(el('span', { className: `zf-rchip ${cls}`, title: tip, text: `${shortProf(prof)} ${formatCu(c.balanceUnits)} · ${act}/${maxv}` }));
+      }
+    }
+    resGridEl.appendChild(
+      el(
+        'div',
+        { className: 'zf-res-card compute' },
+        el(
+          'div',
+          { className: 'zf-res-hdr' },
+          el('div', { className: 'zf-res-title' }, el('span', { text: 'Colab · High-Mem Compute' }), el('span', { className: 'zf-lane-tag compute', text: 'Non-PMU' })),
+          el('span', { className: 'zf-res-sub', text: `${totalActiveVms}/${maxHmVms} hm VMs · ${formatCu(totalCu)} CU` })
+        ),
+        colabChips
+      )
+    );
+  }
+
   function renderAll() {
     renderTopBar();
     renderAccounts();
+    renderResources();
     renderControlsBar();
     renderSessions();
     renderLogs();
@@ -2504,6 +2827,8 @@
           replace: !!m.replace,
           liveUpdate: m.type === 'SYNC_STATE' || !!m.liveUpdate,
         });
+      } else if (m.type === 'RESOURCES_UPDATE' && m.resources && typeof m.resources === 'object') {
+        window.__ZED_FLEET_PANEL__?.updateResources(m.resources);
       }
     };
   } catch (_) {}
@@ -2693,6 +3018,16 @@
       renderAll();
       return { added, total: Object.keys(state.sessions).length };
     },
+    updateResources: (resObj) => {
+      if (resObj && typeof resObj === 'object') {
+        state.resources = resObj;
+        persistState();
+        renderResources();
+        if (state.showGapsModal) renderModals();
+        return { ok: true, ts: resObj.ts || null, gaps: (resObj.setupGaps || []).length };
+      }
+      return { ok: false };
+    },
     addWorkerForAccount,
     removeWorkerForAccount,
     scanAllQuotas,
@@ -2715,6 +3050,10 @@
       liveUpdate: true,
     });
     delete window.__ZED_FLEET_SEED__;
+  }
+  if (window.__ZED_FLEET_RESOURCES__ && typeof window.__ZED_FLEET_RESOURCES__ === 'object') {
+    window.__ZED_FLEET_PANEL__.updateResources(window.__ZED_FLEET_RESOURCES__);
+    delete window.__ZED_FLEET_RESOURCES__;
   }
 
   renderAll();

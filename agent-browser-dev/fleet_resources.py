@@ -46,6 +46,7 @@ PI_API_KEYS_DIR = Path(os.environ.get("PI_API_KEYS_DIR", str(HOME / ".pi" / "api
 COLAB_PROFILES_DIR = Path(os.environ.get("COLAB_PROFILES_DIR", str(HOME / ".colab" / "profiles")))
 FLEET_STATE_DIR = Path(os.environ.get("GEMINI_FLEET_STATE_DIR", str(HOME / ".cache" / "gemini-web-fleet")))
 COOLDOWN_FILE = FLEET_STATE_DIR / "resource_cooldowns.json"
+RESOURCES_STATE_FILE = FLEET_STATE_DIR / "fleet_resources_state.json"
 
 ENV_API_KEY_RE = re.compile(r"^\s*(?:export\s+)?(GOOGLE_GEMINI_API_KEY_(\d+))\s*=\s*(.+?)\s*$")
 
@@ -677,7 +678,7 @@ def run_survey(
     ready_colab = [c["profile"] for c in colab_res if c["hasAdc"] and not c.get("liveErr")]
     total_cu = sum(c["balanceUnits"] or 0.0 for c in colab_res if c["hasAdc"])
 
-    return {
+    report = {
         "ts": int(time.time()),
         "targetUltraCount": target_ultra_count,
         "expectedProfiles": expected_profiles,
@@ -701,6 +702,15 @@ def run_survey(
         },
         "setupGaps": setup_prompts,
     }
+    try:
+        FLEET_STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = RESOURCES_STATE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(report, indent=2))
+        tmp.chmod(0o600)
+        tmp.replace(RESOURCES_STATE_FILE)
+    except Exception:
+        pass
+    return report
 
 
 def print_survey_human(rep: dict[str, Any]) -> None:
@@ -1267,6 +1277,7 @@ def main() -> int:
     p_sv.add_argument("--skip-agy-quota", action="store_true", help="Skip live `agy usage --json` calls")
     p_sv.add_argument("--skip-colab", action="store_true", help="Skip live `colab usage` calls")
     p_sv.add_argument("--resolve-colab-emails", action="store_true", help="Resolve Colab ADC emails via userinfo")
+    p_sv.add_argument("--push-panel", action="store_true", help="Push live resource snapshot to mounted Fleet Control Panel")
     p_sv.add_argument("--json", action="store_true", help="Print JSON output")
 
     p_lg = sub.add_parser("login", help="Initialize isolated profile dir and run (or print) interactive login")
@@ -1325,6 +1336,10 @@ def main() -> int:
             live_colab=not args.skip_colab,
             resolve_colab_emails=args.resolve_colab_emails,
         )
+        if args.push_panel:
+            panel_py = SCRIPT_DIR / "gemini_panel.py"
+            if panel_py.is_file():
+                subprocess.run([sys.executable, str(panel_py), "sync-resources"], check=False, timeout=25)
         if args.json:
             print(json.dumps(rep, indent=2))
         else:

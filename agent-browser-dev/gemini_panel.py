@@ -37,7 +37,43 @@ STATE_DIR = pathlib.Path(
 ROSTER_FILE = STATE_DIR / "gemini_bus_roster.json"
 SESSIONS_FILE = STATE_DIR / "gemini_backend_sessions.json"
 STATE_FILE = STATE_DIR / "gemini_backend_state.json"
+RESOURCES_FILE = STATE_DIR / "fleet_resources_state.json"
 POOL_LOCK_FILE = STATE_DIR / "gemini_pool.lock"
+
+
+def collect_seed_resources(force_refresh: bool = False, max_age_sec: int = 300) -> dict | None:
+    """Load latest multi-resource survey snapshot (pi API/OAuth, agy CLI, Colab), refreshing if stale."""
+    import time
+
+    need_refresh = force_refresh or not RESOURCES_FILE.exists()
+    if not need_refresh:
+        try:
+            age = time.time() - RESOURCES_FILE.stat().st_mtime
+            if age > max_age_sec:
+                need_refresh = True
+        except Exception:
+            need_refresh = True
+    if need_refresh:
+        fr_py = SCRIPT_DIR / "fleet_resources.py"
+        if fr_py.is_file():
+            try:
+                subprocess.run(
+                    [sys.executable, str(fr_py), "survey", "--skip-web", "--json"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=35,
+                    check=False,
+                )
+            except Exception:
+                pass
+    if RESOURCES_FILE.exists():
+        try:
+            data = json.loads(RESOURCES_FILE.read_text())
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return None
 
 
 def ab_eval(session: str, js: str, timeout: int = 30) -> object:
@@ -237,6 +273,9 @@ def cmd_inject(args: argparse.Namespace) -> int:
         if args.seed:
             seed = collect_seed_sessions()
             ab_eval(args.session, f"(() => {{ window.__ZED_FLEET_SEED__ = {json.dumps(seed)}; return {len(seed)}; }})()")
+            resources = collect_seed_resources(force_refresh=args.refresh_resources)
+            if resources:
+                ab_eval(args.session, f"(() => {{ window.__ZED_FLEET_RESOURCES__ = {json.dumps(resources)}; return 1; }})()")
 
         ab_eval(args.session, src, timeout=30)
         if args.wait_secs > 0:
@@ -268,6 +307,24 @@ def cmd_seed(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sync_resources(args: argparse.Namespace) -> int:
+    resources = collect_seed_resources(force_refresh=args.refresh)
+    if not resources:
+        print(json.dumps({"ok": False, "error": "no resources snapshot available"}))
+        return 1
+    payload = json.dumps(resources)
+    js = (
+        "(() => { "
+        f"const res = {payload}; "
+        "try { const ch = new BroadcastChannel('zed_fleet_sync_v1'); ch.postMessage({ type: 'RESOURCES_UPDATE', resources: res }); ch.close(); } catch (_) {} "
+        "return JSON.stringify(window.__ZED_FLEET_PANEL__?.updateResources?.(res) || { ok: true, broadcastOnly: true }); "
+        "})()"
+    )
+    res = ab_eval(args.session, js)
+    print(json.dumps(res, indent=2))
+    return 0
+
+
 def cmd_eject(args: argparse.Namespace) -> int:
     ab_eval(args.session, "(() => { window.__ZED_FLEET_PANEL__?.destroy?.(); location.reload(); return 'reloading'; })()")
     print(json.dumps({"ok": True, "action": "reloading_native_gemini_ui"}))
@@ -280,7 +337,8 @@ def main() -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     pi = sub.add_parser("inject", help="Unwire Gemini UI and mount the Fleet Control Panel in the attached tab")
-    pi.add_argument("--seed", action="store_true", help="Pre-seed tracked sessions & acked respIds from local state")
+    pi.add_argument("--seed", action="store_true", help="Pre-seed tracked sessions, acked respIds & multi-resource telemetry")
+    pi.add_argument("--refresh-resources", action="store_true", help="Force-refresh pi/agy/Colab survey before injecting")
     pi.add_argument("--target-url", default="", help="Optional URL substring (or exact:<url>) to select within --session")
     pi.add_argument("--restore-tab", action="store_true", help="Restore previously active tab after injection")
     pi.add_argument("--wait-secs", type=float, default=5.0, help="Seconds to wait after injection before reading state")
@@ -291,6 +349,10 @@ def main() -> int:
 
     pd = sub.add_parser("seed", help="Push local tracked session roster into an already-mounted panel")
     pd.set_defaults(func=cmd_seed)
+
+    pr = sub.add_parser("sync-resources", help="Push fresh pi/agy/Colab resource telemetry into the mounted panel")
+    pr.add_argument("--refresh", action="store_true", help="Run a fresh fleet_resources.py survey first")
+    pr.set_defaults(func=cmd_sync_resources)
 
     pe = sub.add_parser("eject", help="Destroy the panel and reload native Gemini Web UI")
     pe.set_defaults(func=cmd_eject)
