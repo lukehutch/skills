@@ -47,6 +47,7 @@ COLAB_PROFILES_DIR = Path(os.environ.get("COLAB_PROFILES_DIR", str(HOME / ".cola
 FLEET_STATE_DIR = Path(os.environ.get("GEMINI_FLEET_STATE_DIR", str(HOME / ".cache" / "gemini-web-fleet")))
 COOLDOWN_FILE = FLEET_STATE_DIR / "resource_cooldowns.json"
 RESOURCES_STATE_FILE = FLEET_STATE_DIR / "fleet_resources_state.json"
+ACTIVE_WORKERS_FILE = FLEET_STATE_DIR / "active_resource_workers.json"
 
 ENV_API_KEY_RE = re.compile(r"^\s*(?:export\s+)?(GOOGLE_GEMINI_API_KEY_(\d+))\s*=\s*(.+?)\s*$")
 
@@ -175,6 +176,155 @@ def mark_cooldown(service: str, profile: str, seconds: float, reason: str) -> No
         "markedAt": int(time.time()),
     }
     save_cooldowns(data)
+
+
+def _pid_alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def _extract_prompt_meta(prompt: str) -> tuple[str | None, str]:
+    proj: str | None = None
+    summary = ""
+    for ln in (prompt or "").splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        m = re.match(r"^#\s*Project:\s*([A-Za-z0-9_.-]+)", s, re.I)
+        if m and not proj:
+            proj = m.group(1)
+            continue
+        if not summary:
+            summary = re.sub(r"^#+\s*", "", s)[:120]
+    return (proj, summary or "Running job…")
+
+
+def load_active_workers() -> dict[str, dict[str, Any]]:
+    try:
+        if ACTIVE_WORKERS_FILE.is_file():
+            data = json.loads(ACTIVE_WORKERS_FILE.read_text())
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def record_worker_state(worker_id: str, entry: dict[str, Any]) -> None:
+    try:
+        FLEET_STATE_DIR.mkdir(parents=True, exist_ok=True)
+        data = load_active_workers()
+        cur = data.get(worker_id) if isinstance(data.get(worker_id), dict) else {}
+        merged = {**cur, **entry, "id": worker_id, "updatedTs": int(time.time())}
+        data[worker_id] = merged
+        tmp = ACTIVE_WORKERS_FILE.with_name(f"{ACTIVE_WORKERS_FILE.name}.{os.getpid()}.{time.time_ns()}.tmp")
+        tmp.write_text(json.dumps(data, indent=2, sort_keys=True))
+        tmp.chmod(0o600)
+        tmp.replace(ACTIVE_WORKERS_FILE)
+    except Exception:
+        pass
+
+
+def _scan_live_cli_processes() -> dict[str, dict[str, Any]]:
+    """Detect currently running `pi`, `agy`, and `colab exec` workers from OS process table (zero secrets)."""
+    found: dict[str, dict[str, Any]] = {}
+    now_ts = int(time.time())
+    try:
+        r = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True, timeout=5)
+        if r.returncode != 0:
+            return found
+        for raw in r.stdout.splitlines():
+            s = raw.strip()
+            if not s:
+                continue
+            parts = s.split(None, 1)
+            if len(parts) < 2:
+                continue
+            try:
+                pid = int(parts[0])
+            except ValueError:
+                continue
+            cmd = parts[1]
+            # 1. fleet_resources.py run-pi <profile> --mode <oauth|api-key> ...
+            m_pi = re.search(r"fleet_resources\.py\s+run-pi\s+([A-Za-z0-9_.-]+)\s+.*--mode\s+(oauth|api-key)", cmd)
+            if m_pi:
+                prof, mode = m_pi.group(1), m_pi.group(2)
+                svc = "pi-oauth" if mode == "oauth" else "pi-api-key"
+                wid = f"{svc}:{prof}"
+                m_pf = re.search(r"--prompt-file\s+(\S+)", cmd)
+                proj, line = (None, f"Running pi ({mode})…")
+                if m_pf and Path(m_pf.group(1)).is_file():
+                    proj, line = _extract_prompt_meta(Path(m_pf.group(1)).read_text(errors="replace")[:1200])
+                m_mod = re.search(r"--model\s+(\S+)", cmd)
+                found[wid] = {
+                    "id": wid,
+                    "service": svc,
+                    "profile": prof,
+                    "project": proj,
+                    "kind": "WORKING",
+                    "statusLine": line,
+                    "model": m_mod.group(1) if m_mod else (DEFAULT_PI_OAUTH_MODEL if mode == "oauth" else DEFAULT_PI_API_MODEL),
+                    "pid": pid,
+                    "updatedTs": now_ts,
+                }
+                continue
+            # 2. fleet_resources.py run-agy <profile> ...
+            m_agy = re.search(r"fleet_resources\.py\s+run-agy\s+([A-Za-z0-9_.-]+)\b", cmd)
+            if m_agy:
+                prof = m_agy.group(1)
+                wid = f"agy:{prof}"
+                m_pf = re.search(r"--prompt-file\s+(\S+)", cmd)
+                proj, line = (None, "Running agy CLI session…")
+                if m_pf and Path(m_pf.group(1)).is_file():
+                    proj, line = _extract_prompt_meta(Path(m_pf.group(1)).read_text(errors="replace")[:1200])
+                m_mod = re.search(r"--model\s+(\S+)", cmd)
+                found[wid] = {
+                    "id": wid,
+                    "service": "agy",
+                    "profile": prof,
+                    "project": proj,
+                    "kind": "WORKING",
+                    "statusLine": line,
+                    "model": m_mod.group(1) if m_mod else DEFAULT_AGY_MODEL,
+                    "pid": pid,
+                    "updatedTs": now_ts,
+                }
+                continue
+            # 3. fleet_resources.py colab exec --profile <prof> --session <sess> ...
+            m_cb = re.search(r"fleet_resources\.py\s+colab\s+exec\b.*--profile\s+([A-Za-z0-9_.-]+).*--session\s+([A-Za-z0-9_.-]+)", cmd)
+            if m_cb:
+                prof, sess = m_cb.group(1), m_cb.group(2)
+                wid = f"colab:{prof}:{sess}"
+                m_sc = re.search(r"--script\s+(\S+)", cmd)
+                line = f"Executing {Path(m_sc.group(1)).name}" if m_sc else "Executing remote cloud compute job…"
+                if m_sc and Path(m_sc.group(1)).is_file():
+                    txt = Path(m_sc.group(1)).read_text(errors="replace")
+                    hdrs = re.findall(r'echo\s+"===\s*([^"]+?)\s*==="', txt)
+                    if hdrs:
+                        line = " · ".join(hdrs[:3])[:110]
+                found[wid] = {
+                    "id": wid,
+                    "service": "colab",
+                    "profile": prof,
+                    "session": sess,
+                    "project": "zed",
+                    "kind": "WORKING",
+                    "statusLine": line,
+                    "pid": pid,
+                    "updatedTs": now_ts,
+                }
+    except Exception:
+        pass
+    return found
 
 
 def read_email_hint(profile_dir: Path) -> str | None:
@@ -509,6 +659,30 @@ def probe_colab_profile(profile_dir: Path, live: bool = True, resolve_email: boo
         except Exception as exc:
             live_err = str(exc)
 
+    sessions_meta: list[dict[str, Any]] = []
+    sf = profile_dir / "sessions.json"
+    if sf.is_file():
+        try:
+            sdata = json.loads(sf.read_text())
+            if isinstance(sdata, dict):
+                for sname, sval in sorted(sdata.items()):
+                    if not isinstance(sval, dict):
+                        continue
+                    last_ex = sval.get("last_execution")
+                    last_ex_str = last_ex[-1] if isinstance(last_ex, list) and last_ex else None
+                    sessions_meta.append(
+                        {
+                            "name": str(sval.get("name") or sname),
+                            "machineShape": str(sval.get("machine_shape") or "HIGH_RAM"),
+                            "accelerator": str(sval.get("accelerator") or "NONE"),
+                            "endpoint": str(sval.get("endpoint") or ""),
+                            "lastExecution": last_ex_str,
+                            "running": bool(sval.get("running")),
+                        }
+                    )
+        except Exception:
+            pass
+
     return {
         "profile": name,
         "dir": str(profile_dir),
@@ -516,8 +690,9 @@ def probe_colab_profile(profile_dir: Path, live: bool = True, resolve_email: boo
         "hasAdc": has_adc,
         "balanceUnits": balance,
         "usageRatePerHr": rate,
-        "activeVms": active_vms,
+        "activeVms": active_vms if active_vms is not None else len(sessions_meta),
         "maxHmVms": DEFAULT_MAX_HM_PER_COLAB_ACCT if has_adc else 0,
+        "sessions": sessions_meta,
         "liveErr": live_err,
     }
 
@@ -682,8 +857,225 @@ def run_survey(
     ready_colab = [c["profile"] for c in colab_res if c["hasAdc"] and not c.get("liveErr")]
     total_cu = sum(c["balanceUnits"] or 0.0 for c in colab_res if c["hasAdc"])
 
+    # Merge recorded + live OS process activity into structured LLM & Compute worker box lists
+    now_ts = int(time.time())
+    reg_workers = load_active_workers()
+    live_procs = _scan_live_cli_processes()
+
+    def _live_entry(wid: str) -> dict[str, Any] | None:
+        if wid in live_procs:
+            return live_procs[wid]
+        rec = reg_workers.get(wid)
+        if not isinstance(rec, dict):
+            return None
+        if rec.get("kind") == "WORKING" and not _pid_alive(rec.get("pid")):
+            return None
+        if rec.get("kind") in ("DONE", "ERROR") and (now_ts - int(rec.get("updatedTs") or 0)) > 900:
+            return None
+        return rec
+
+    llm_workers: list[dict[str, Any]] = []
+    # 1. pi Gemini API key boxes
+    for s in env_api_slots:
+        slot = s["slot"]
+        wid = f"pi-api-key:{slot}"
+        act = _live_entry(wid)
+        if act and act.get("kind") == "WORKING":
+            kind = "WORKING"
+            sline = act.get("statusLine") or f"Running {DEFAULT_PI_API_MODEL}…"
+        elif s["cooledDown"]:
+            kind = "IDLE"
+            sline = f"Cooldown ({max(1, int(s['cooldownSec'] // 60))}m) · credits depleted / rate-limited"
+        elif act and act.get("kind") in ("DONE", "ERROR"):
+            kind = act["kind"]
+            sline = act.get("statusLine") or "Finished"
+        else:
+            kind = "FREE"
+            sline = f"Ready ($100/mo AI Studio promo · {s['envVar']})"
+        llm_workers.append(
+            {
+                "id": wid,
+                "service": "pi-api-key",
+                "serviceLabel": "pi·API",
+                "lane": "Lane B1",
+                "profile": slot,
+                "name": slot,
+                "project": (act or {}).get("project") if kind == "WORKING" else None,
+                "kind": kind,
+                "statusLine": sline,
+                "model": (act or {}).get("model") or DEFAULT_PI_API_MODEL,
+                "meta": f"{s['envVar']} · ~/.env",
+                "updatedTs": int((act or {}).get("updatedTs") or now_ts),
+                "cooledDown": bool(s["cooledDown"]),
+            }
+        )
+
+    # 2. pi 3P Ultra OAuth boxes
+    pi_by_name = {p["profile"]: p for p in pi_res}
+    for prof in expected_profiles:
+        p = pi_by_name.get(prof)
+        wid = f"pi-oauth:{prof}"
+        act = _live_entry(wid)
+        if act and act.get("kind") == "WORKING":
+            kind = "WORKING"
+            sline = act.get("statusLine") or f"Running {DEFAULT_PI_OAUTH_MODEL}…"
+        elif not p or not p["oauthReady"]:
+            kind = "ERROR"
+            sline = "OAuth missing/expired — run login pi-oauth"
+        elif p["oauthCooledDown"]:
+            kind = "IDLE"
+            sline = f"OAuth cooldown/expired ({max(1, int(p['oauthCooldownSec'] // 60))}m) — re-login if 7d expired"
+        elif act and act.get("kind") in ("DONE", "ERROR"):
+            kind = act["kind"]
+            sline = act.get("statusLine") or "Finished"
+        else:
+            kind = "FREE"
+            sline = "Ready ($100/mo × 12m 3P Ultra OAuth)"
+        llm_workers.append(
+            {
+                "id": wid,
+                "service": "pi-oauth",
+                "serviceLabel": "pi·OAuth",
+                "lane": "Lane B1",
+                "profile": prof,
+                "name": prof,
+                "project": (act or {}).get("project") if kind == "WORKING" else None,
+                "kind": kind,
+                "statusLine": sline,
+                "model": (act or {}).get("model") or DEFAULT_PI_OAUTH_MODEL,
+                "meta": (p or {}).get("email") or prof,
+                "updatedTs": int((act or {}).get("updatedTs") or now_ts),
+                "cooledDown": bool((p or {}).get("oauthCooledDown")),
+            }
+        )
+
+    # 3. commandline agy CLI boxes
+    agy_by_name = {a["profile"]: a for a in agy_res}
+    for prof in expected_profiles:
+        a = agy_by_name.get(prof)
+        wid = f"agy:{prof}"
+        act = _live_entry(wid)
+        wk = (a or {}).get("weeklyRemainingPct")
+        wk_txt = f"wk {round(wk)}%" if wk is not None else "signed in"
+        if act and act.get("kind") == "WORKING":
+            kind = "WORKING"
+            sline = act.get("statusLine") or f"Running {DEFAULT_AGY_MODEL}…"
+        elif not a or not a["signedIn"]:
+            kind = "ERROR"
+            sline = "Not signed in — run login agy"
+        elif act and act.get("kind") in ("DONE", "ERROR"):
+            kind = act["kind"]
+            sline = act.get("statusLine") or "Finished"
+        elif wk is not None and wk <= 0:
+            kind = "IDLE"
+            sline = f"Weekly Gemini quota 0% ({(a or {}).get('weeklyReset') or 'awaiting reset'})"
+        else:
+            kind = "FREE"
+            sline = f"Ready ({wk_txt} · 1 worker/account)"
+        llm_workers.append(
+            {
+                "id": wid,
+                "service": "agy",
+                "serviceLabel": "agy·CLI",
+                "lane": "Lane B2",
+                "profile": prof,
+                "name": prof,
+                "project": (act or {}).get("project") if kind == "WORKING" else None,
+                "kind": kind,
+                "statusLine": sline,
+                "model": (act or {}).get("model") or DEFAULT_AGY_MODEL,
+                "meta": f"{(a or {}).get('email') or prof} · {wk_txt}",
+                "updatedTs": int((act or {}).get("updatedTs") or now_ts),
+                "weeklyRemainingPct": wk,
+            }
+        )
+
+    # 4. Computational workers (Colab --high-mem VMs, listed LAST under divider)
+    compute_workers: list[dict[str, Any]] = []
+    colab_by_name = {c["profile"]: c for c in colab_res}
+    for prof in expected_profiles:
+        c = colab_by_name.get(prof)
+        if not c or not c["hasAdc"]:
+            compute_workers.append(
+                {
+                    "id": f"colab:{prof}:none",
+                    "service": "colab",
+                    "serviceLabel": "Colab",
+                    "profile": prof,
+                    "session": None,
+                    "name": prof,
+                    "project": None,
+                    "kind": "ERROR",
+                    "statusLine": "Colab ADC missing — click Setup Gaps",
+                    "shape": "no ADC",
+                    "balanceUnits": None,
+                    "usageRatePerHr": 0.0,
+                    "meta": f"0/{DEFAULT_MAX_HM_PER_COLAB_ACCT} hm VMs",
+                    "updatedTs": now_ts,
+                }
+            )
+            continue
+        bal = c.get("balanceUnits")
+        bal_str = f"{bal:.1f} CU" if bal is not None else "? CU"
+        rate = c.get("usageRatePerHr") or 0.0
+        sessions = c.get("sessions") or []
+        if sessions:
+            for sm in sessions:
+                sname = sm["name"]
+                wid = f"colab:{prof}:{sname}"
+                act = _live_entry(wid)
+                accel = sm.get("accelerator") or "NONE"
+                shape = "8-core · 50 GB" + (f" · {accel}" if accel != "NONE" else " high-mem")
+                if (act and act.get("kind") == "WORKING") or sm.get("running"):
+                    kind = "WORKING"
+                    sline = (act or {}).get("statusLine") or f"Executing on {sname}…"
+                elif act and act.get("kind") in ("DONE", "ERROR"):
+                    kind = "IDLE" if act["kind"] == "DONE" else "ERROR"
+                    sline = act.get("statusLine") or f"Warm VM ready ({shape})"
+                else:
+                    kind = "IDLE"
+                    last_ex = sm.get("lastExecution")
+                    sline = f"Warm VM ready ({shape})" + (f" · last run {last_ex}" if last_ex else "")
+                compute_workers.append(
+                    {
+                        "id": wid,
+                        "service": "colab",
+                        "serviceLabel": "Colab",
+                        "profile": prof,
+                        "session": sname,
+                        "name": sname,
+                        "project": (act or {}).get("project") if kind == "WORKING" else None,
+                        "kind": kind,
+                        "statusLine": sline,
+                        "shape": shape,
+                        "balanceUnits": bal,
+                        "usageRatePerHr": rate,
+                        "meta": f"{prof} · {bal_str} · {rate:.2f} CU/hr · {c.get('activeVms') or len(sessions)}/{c.get('maxHmVms') or 5} VMs",
+                        "updatedTs": int((act or {}).get("updatedTs") or now_ts),
+                    }
+                )
+        else:
+            compute_workers.append(
+                {
+                    "id": f"colab:{prof}:standby",
+                    "service": "colab",
+                    "serviceLabel": "Colab",
+                    "profile": prof,
+                    "session": None,
+                    "name": f"{prof} (standby)",
+                    "project": None,
+                    "kind": "FREE",
+                    "statusLine": f"0/{c.get('maxHmVms') or 5} high-mem VMs active · {bal_str} available",
+                    "shape": "8-core · 50 GB on-demand",
+                    "balanceUnits": bal,
+                    "usageRatePerHr": rate,
+                    "meta": f"{c.get('email') or prof} · {bal_str}",
+                    "updatedTs": now_ts,
+                }
+            )
+
     report = {
-        "ts": int(time.time()),
+        "ts": now_ts,
         "targetUltraCount": target_ultra_count,
         "expectedProfiles": expected_profiles,
         "web": web,
@@ -693,6 +1085,8 @@ def run_survey(
         "extraApiKeyFiles": extra_key_files,
         "agy": agy_res,
         "colab": colab_res,
+        "llmWorkers": llm_workers,
+        "computeWorkers": compute_workers,
         "prioritySummary": {
             "tier1_webUiMaxSlots": len(web_ultra) * MAX_WEB_WORKERS_PER_ULTRA,
             "tier1_webUltraAccounts": len(web_ultra),
@@ -953,16 +1347,40 @@ def run_pi_session(
         cmd.extend(["--mode", "json"])
     cmd.append(prompt)
     t0 = time.time()
+    svc_key = "pi-oauth" if mode == "oauth" else "pi-api-key"
+    wid = f"{svc_key}:{profile}"
+    proj_tag, line_tag = _extract_prompt_meta(prompt)
+    record_worker_state(
+        wid,
+        {
+            "service": svc_key,
+            "profile": profile,
+            "project": proj_tag,
+            "kind": "WORKING",
+            "statusLine": line_tag,
+            "model": use_model,
+            "pid": os.getpid(),
+            "startedTs": int(t0),
+        },
+    )
     try:
         r = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout_s)
         dt = round(time.time() - t0, 2)
         combined = (r.stderr or "") + "\n" + (r.stdout or "")
         if r.returncode != 0 and QUOTA_ERR_RE.search(combined):
-            svc_key = "pi-oauth" if mode == "oauth" else "pi-api-key"
             mark_cooldown(svc_key, profile, 1800, combined[-240:])
+        record_worker_state(
+            wid,
+            {
+                "kind": "DONE" if r.returncode == 0 else "ERROR",
+                "statusLine": f"Completed in {dt}s · {line_tag}" if r.returncode == 0 else f"Failed (rc={r.returncode}) · {line_tag}",
+                "durationSec": dt,
+                "pid": None,
+            },
+        )
         return {
             "ok": r.returncode == 0,
-            "service": "pi-oauth" if mode == "oauth" else "pi-api-key",
+            "service": svc_key,
             "profile": profile,
             "model": use_model,
             "rc": r.returncode,
@@ -971,6 +1389,7 @@ def run_pi_session(
             "stderrTail": (r.stderr or "")[-1000:],
         }
     except subprocess.TimeoutExpired:
+        record_worker_state(wid, {"kind": "ERROR", "statusLine": f"Timeout after {timeout_s}s", "pid": None})
         return {"ok": False, "service": f"pi-{mode}", "profile": profile, "error": f"timeout after {timeout_s}s"}
 
 
@@ -1015,12 +1434,36 @@ def run_agy_session(
         prompt,
     ]
     t0 = time.time()
+    wid = f"agy:{profile}"
+    proj_tag, line_tag = _extract_prompt_meta(prompt)
+    record_worker_state(
+        wid,
+        {
+            "service": "agy",
+            "profile": profile,
+            "project": proj_tag,
+            "kind": "WORKING",
+            "statusLine": line_tag,
+            "model": use_model,
+            "pid": os.getpid(),
+            "startedTs": int(t0),
+        },
+    )
     try:
         r = subprocess.run(cmd, cwd=cwd, env=agy_env(pdir), capture_output=True, text=True, timeout=timeout_s)
         dt = round(time.time() - t0, 2)
         combined = (r.stderr or "") + "\n" + (r.stdout or "")
         if r.returncode != 0 and QUOTA_ERR_RE.search(combined):
             mark_cooldown("agy", profile, 3600, combined[-240:])
+        record_worker_state(
+            wid,
+            {
+                "kind": "DONE" if r.returncode == 0 else "ERROR",
+                "statusLine": f"Completed in {dt}s · {line_tag}" if r.returncode == 0 else f"Failed (rc={r.returncode}) · {line_tag}",
+                "durationSec": dt,
+                "pid": None,
+            },
+        )
         return {
             "ok": r.returncode == 0,
             "service": "agy",
@@ -1032,6 +1475,7 @@ def run_agy_session(
             "stderrTail": (r.stderr or "")[-1000:],
         }
     except subprocess.TimeoutExpired:
+        record_worker_state(wid, {"kind": "ERROR", "statusLine": f"Timeout after {timeout_s}s", "pid": None})
         return {"ok": False, "service": "agy", "profile": profile, "error": f"timeout after {timeout_s}s"}
 
 
@@ -1254,7 +1698,34 @@ def cmd_colab(args: argparse.Namespace) -> int:
             return 2
         cell = "%%bash\nset -euo pipefail\n" + script_body.rstrip() + "\n"
         cmd = colab_base_cmd(pdir) + ["exec", "-s", args.session, "--timeout", str(args.timeout)]
+        wid = f"colab:{args.profile}:{args.session}"
+        hdrs = re.findall(r'echo\s+"===\s*([^"]+?)\s*==="', script_body)
+        sline = " · ".join(hdrs[:3])[:110] if hdrs else (Path(args.script).name if args.script else script_body.strip().splitlines()[0][:100])
+        t0 = time.time()
+        record_worker_state(
+            wid,
+            {
+                "service": "colab",
+                "profile": args.profile,
+                "session": args.session,
+                "project": os.environ.get("GEMINI_PROJECT") or "zed",
+                "kind": "WORKING",
+                "statusLine": sline,
+                "pid": os.getpid(),
+                "startedTs": int(t0),
+            },
+        )
         r = subprocess.run(cmd, input=cell, env=colab_env(pdir), capture_output=True, text=True, timeout=args.timeout + 30)
+        dt = round(time.time() - t0, 1)
+        record_worker_state(
+            wid,
+            {
+                "kind": "DONE" if r.returncode == 0 else "ERROR",
+                "statusLine": f"Finished ({dt}s) · {sline}" if r.returncode == 0 else f"Exit {r.returncode} ({dt}s) · {sline}",
+                "durationSec": dt,
+                "pid": None,
+            },
+        )
         sys.stdout.write(r.stdout)
         sys.stderr.write(r.stderr)
         return r.returncode

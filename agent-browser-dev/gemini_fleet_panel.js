@@ -273,6 +273,7 @@
     lastQuotaPollTs: saved.lastQuotaPollTs || 0,
     lastSessionPollTs: saved.lastSessionPollTs || 0,
     drawerKey: null,
+    inspectResourceWorker: null,
     showGapsModal: false,
     runnerWin: null,
     destroyed: false,
@@ -1932,6 +1933,31 @@
       flex-direction: column;
       gap: 4px;
     }
+    .zf-workers-divider {
+      border: 0;
+      border-top: 1px solid #1e293b;
+      margin: 14px 0 12px 0;
+      position: relative;
+    }
+    .zf-svc-chip {
+      font-size: 9.5px;
+      font-weight: 700;
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      letter-spacing: 0.02em;
+    }
+    .zf-svc-chip.pi-api { background: rgba(16,185,129,0.16); color: #34d399; border: 1px solid rgba(16,185,129,0.38); }
+    .zf-svc-chip.pi-oauth { background: rgba(139,92,246,0.16); color: #c4b5fd; border: 1px solid rgba(139,92,246,0.38); }
+    .zf-svc-chip.agy { background: rgba(245,158,11,0.16); color: #fbbf24; border: 1px solid rgba(245,158,11,0.38); }
+    .zf-svc-chip.colab { background: rgba(56,189,248,0.16); color: #38bdf8; border: 1px solid rgba(56,189,248,0.40); }
+    .zf-sess-card.compute-card {
+      border-color: #1e3a5f;
+      background: linear-gradient(180deg, #0d1929 0%, #111827 100%);
+    }
+    .zf-sess-card.compute-card.kind-WORKING {
+      border-color: #38bdf8;
+    }
   `;
 
   // =========================================================================
@@ -1948,6 +1974,9 @@
   const resMetaEl = el('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', fontSize: '10.5px', color: '#64748b' } });
   const controlsBarEl = el('div', { className: 'zf-controls-bar' });
   const sessGridEl = el('div', { className: 'zf-sess-grid' });
+  const llmSummaryEl = el('div', { id: 'zf-poll-age', style: { fontSize: '10.5px', color: '#64748b' } });
+  const computeGridEl = el('div', { className: 'zf-sess-grid' });
+  const computeMetaEl = el('div', { style: { fontSize: '10.5px', color: '#7dd3fc' } });
   const logPanelEl = el('div', { className: 'zf-log-panel' });
   const modalLayerEl = el('div', {});
 
@@ -1982,12 +2011,20 @@
       el(
         'div',
         { className: 'zf-section-hdr' },
-        el('div', { className: 'zf-section-title', text: 'Workers · Live Backend Status' }),
-        el('div', { id: 'zf-poll-age', style: { fontSize: '10.5px', color: '#64748b' } })
+        el('div', { className: 'zf-section-title', text: 'LLM workers' }),
+        llmSummaryEl
       ),
       controlsBarEl,
       el('div', { style: { height: '7px' } }),
-      sessGridEl
+      sessGridEl,
+      el('hr', { className: 'zf-workers-divider' }),
+      el(
+        'div',
+        { className: 'zf-section-hdr' },
+        el('div', { className: 'zf-section-title', style: { color: '#7dd3fc' }, text: 'Computational workers' }),
+        computeMetaEl
+      ),
+      computeGridEl
     ),
     el(
       'section',
@@ -2005,6 +2042,12 @@
     for (const s of Object.values(state.sessions)) {
       c.ALL++;
       if (c[s.kind] !== undefined) c[s.kind]++;
+    }
+    const extraLlm = Array.isArray(state.resources?.llmWorkers) ? state.resources.llmWorkers : [];
+    for (const w of extraLlm) {
+      c.ALL++;
+      const k = w.kind === 'DONE' ? 'IDLE' : w.kind;
+      if (c[k] !== undefined) c[k]++;
     }
     return c;
   }
@@ -2295,13 +2338,117 @@
     return { text: s.lastStep || 'Idle', isIdle: true };
   }
 
+  function svcChipClass(svc) {
+    if (svc === 'pi-api-key') return 'pi-api';
+    if (svc === 'pi-oauth') return 'pi-oauth';
+    if (svc === 'agy') return 'agy';
+    return 'colab';
+  }
+
+  function renderResourceWorkerCard(w, isCompute) {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const kind = w.kind === 'DONE' ? 'IDLE' : (w.kind || 'IDLE');
+    const cssKind = String(kind).replace('+', '-');
+    const ageStr = w.updatedTs ? fmtDur(Math.max(0, nowSec - Number(w.updatedTs))) : '—';
+    const showProj = Boolean(w.project && kind === 'WORKING');
+    const lineText = w.statusLine || (isCompute ? 'Ready for non-PMU cloud compute' : 'Ready');
+    const isIdle = kind === 'IDLE' || kind === 'FREE';
+    const titleName = isCompute ? (w.session || w.name || w.profile) : (w.name || w.profile);
+    const shortChip = isCompute
+      ? `Colab · ${shortProf(w.profile)}`
+      : `${w.serviceLabel || w.service}`;
+    return el(
+      'div',
+      { className: `zf-sess-card${isCompute ? ' compute-card' : ''} kind-${cssKind}` },
+      el(
+        'div',
+        { className: 'zf-sess-hdr' },
+        el(
+          'div',
+          { className: 'zf-sess-left' },
+          el('span', { className: `zf-svc-chip ${svcChipClass(w.service)}`, text: shortChip }),
+          el('span', { className: 'zf-sess-name', text: isCompute ? titleName : shortProf(titleName), title: `${w.service}: ${titleName}` }),
+          showProj
+            ? el('span', {
+                className: 'zf-proj-badge',
+                style: projectBadgeStyle(w.project),
+                text: w.project,
+                title: `Project: ${w.project}`,
+              })
+            : null
+        ),
+        el(
+          'div',
+          { className: 'zf-sess-right' },
+          el('span', { className: `zf-state-badge zf-st-${cssKind}`, text: kind }),
+          el('button', {
+            className: 'zf-btn xs',
+            text: 'Inspect',
+            onClick: () => {
+              state.inspectResourceWorker = w;
+              renderModals();
+            },
+          })
+        )
+      ),
+      el('div', { className: `zf-step-line${isIdle ? ' idle' : ''}`, text: lineText, title: lineText }),
+      el(
+        'div',
+        { className: 'zf-sess-meta' },
+        el('span', { text: w.meta || (isCompute ? w.shape || 'Colab high-mem' : w.lane || '') }),
+        el('span', { text: isCompute ? (w.shape || 'non-PMU') : (w.model || `updated ${ageStr} ago`) })
+      )
+    );
+  }
+
+  function renderComputeWorkers() {
+    clearNode(computeGridEl);
+    clearNode(computeMetaEl);
+    const list = Array.isArray(state.resources?.computeWorkers) ? state.resources.computeWorkers : [];
+    const q = state.settings.search.trim().toLowerCase();
+    const workingCnt = list.filter((w) => w.kind === 'WORKING').length;
+    const warmVms = list.filter((w) => Boolean(w.session)).length;
+    const totalCu = Number(state.resources?.prioritySummary?.colabTotalComputeUnits || 0);
+    const maxVms = Number(state.resources?.prioritySummary?.colabMaxHighMemVms || 0);
+    computeMetaEl.textContent = `${workingCnt} working · ${warmVms}/${maxVms || 40} active high-mem VMs · ${formatCu(totalCu)} CU · Non-PMU`;
+
+    const orderRank = { WORKING: 0, ERROR: 1, IDLE: 2, FREE: 3 };
+    const filtered = list
+      .filter((w) => {
+        if (q) {
+          const hay = `colab ${w.profile || ''} ${w.session || ''} ${w.name || ''} ${w.statusLine || ''} ${w.meta || ''}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        const ra = orderRank[a.kind] ?? 9;
+        const rb = orderRank[b.kind] ?? 9;
+        if (ra !== rb) return ra - rb;
+        return String(a.id).localeCompare(String(b.id));
+      });
+
+    if (!filtered.length) {
+      computeGridEl.appendChild(
+        el('div', { style: { color: '#64748b', padding: '10px' }, text: list.length ? 'No computational workers match the active search.' : 'No Colab computational workers seeded yet — run fleet_resources.py survey --push-panel.' })
+      );
+      return;
+    }
+    for (const w of filtered) {
+      computeGridEl.appendChild(renderResourceWorkerCard(w, true));
+    }
+  }
+
   function renderSessions() {
     clearNode(sessGridEl);
+    const extraLlmAll = Array.isArray(state.resources?.llmWorkers) ? state.resources.llmWorkers : [];
     const pollAgeEl = document.getElementById('zf-poll-age');
     if (pollAgeEl) {
-      pollAgeEl.textContent = state.lastSessionPollTs
+      const webCnt = Object.keys(state.sessions).length;
+      const syncStr = state.lastSessionPollTs
         ? `Synced ${fmtDur((Date.now() - state.lastSessionPollTs) / 1000)} ago`
         : 'Syncing…';
+      pollAgeEl.textContent = `${webCnt} Web UI · ${extraLlmAll.length} CLI/API (pi + agy) · ${syncStr}`;
     }
 
     const q = state.settings.search.trim().toLowerCase();
@@ -2330,11 +2477,48 @@
         return String(a.name).localeCompare(String(b.name));
       });
 
-    if (!list.length) {
+    const filteredExtraLlm = extraLlmAll
+      .filter((w) => {
+        if (state.settings.filterAcct !== 'ALL') return false;
+        const wk = w.kind === 'DONE' ? 'IDLE' : w.kind;
+        if (state.settings.filterKind !== 'ALL' && wk !== state.settings.filterKind) return false;
+        if (fp === '__FREE__') {
+          if (w.project && wk === 'WORKING') return false;
+        } else if (fp !== 'ALL') {
+          if (!w.project || w.project !== fp) return false;
+        }
+        if (q) {
+          const hay = `${w.service || ''} ${w.serviceLabel || ''} ${w.profile || ''} ${w.name || ''} ${w.project || ''} ${w.statusLine || ''} ${w.model || ''} ${w.meta || ''}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        const ka = a.kind === 'DONE' ? 'IDLE' : a.kind;
+        const kb = b.kind === 'DONE' ? 'IDLE' : b.kind;
+        const ra = orderRank[ka] ?? 9;
+        const rb = orderRank[kb] ?? 9;
+        if (ra !== rb) return ra - rb;
+        const svcOrd = { 'pi-api-key': 0, 'pi-oauth': 1, agy: 2 };
+        const sa = svcOrd[a.service] ?? 9;
+        const sb = svcOrd[b.service] ?? 9;
+        if (sa !== sb) return sa - sb;
+        return String(a.profile).localeCompare(String(b.profile));
+      });
+
+    if (!list.length && !filteredExtraLlm.length) {
       sessGridEl.appendChild(
-        el('div', { style: { color: '#64748b', padding: '10px' }, text: 'No workers match the active filter.' })
+        el('div', { style: { color: '#64748b', padding: '10px' }, text: 'No LLM workers match the active filter.' })
       );
+      renderComputeWorkers();
       return;
+    }
+
+    // Active (WORKING) CLI/API LLM workers appear right alongside active Web UI workers; idle/free CLI/API boxes follow Web UI slots
+    const activeExtraLlm = filteredExtraLlm.filter((w) => w.kind === 'WORKING');
+    const otherExtraLlm = filteredExtraLlm.filter((w) => w.kind !== 'WORKING');
+    for (const w of activeExtraLlm) {
+      sessGridEl.appendChild(renderResourceWorkerCard(w, false));
     }
 
     const nowSec = Math.floor(Date.now() / 1000);
@@ -2399,6 +2583,11 @@
       );
       sessGridEl.appendChild(card);
     }
+
+    for (const w of otherExtraLlm) {
+      sessGridEl.appendChild(renderResourceWorkerCard(w, false));
+    }
+    renderComputeWorkers();
   }
 
   function renderLogs() {
@@ -2481,6 +2670,28 @@
                     : [])
                 )
               ))
+        )
+      );
+      modalLayerEl.appendChild(overlay);
+      return;
+    }
+
+    if (state.inspectResourceWorker) {
+      const w = state.inspectResourceWorker;
+      const overlay = el(
+        'div',
+        { className: 'zf-overlay', onClick: (e) => { if (e.target === overlay) { state.inspectResourceWorker = null; renderModals(); } } },
+        el(
+          'div',
+          { className: 'zf-modal' },
+          el(
+            'div',
+            { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' } },
+            el('div', { style: { fontSize: '14px', fontWeight: 700 }, text: `${w.serviceLabel || w.service} · ${w.session || w.name || w.profile} [${w.kind}]` }),
+            el('button', { className: 'zf-btn xs', text: 'Close', onClick: () => { state.inspectResourceWorker = null; renderModals(); } })
+          ),
+          el('div', { style: { fontSize: '11.5px', color: '#94a3b8' }, text: `${w.meta || ''}${w.model ? ' · ' + w.model : ''}${w.shape ? ' · ' + w.shape : ''}` }),
+          el('pre', { className: 'zf-pre', text: JSON.stringify(w, null, 2) })
         )
       );
       modalLayerEl.appendChild(overlay);
@@ -3025,9 +3236,17 @@
       if (resObj && typeof resObj === 'object') {
         state.resources = resObj;
         persistState();
+        renderTopBar();
         renderResources();
-        if (state.showGapsModal) renderModals();
-        return { ok: true, ts: resObj.ts || null, gaps: (resObj.setupGaps || []).length };
+        renderSessions();
+        if (state.showGapsModal || state.inspectResourceWorker) renderModals();
+        return {
+          ok: true,
+          ts: resObj.ts || null,
+          gaps: (resObj.setupGaps || []).length,
+          llmWorkers: (resObj.llmWorkers || []).length,
+          computeWorkers: (resObj.computeWorkers || []).length,
+        };
       }
       return { ok: false };
     },
