@@ -144,13 +144,16 @@ mbx_disk_guard() {
   local avail_kb
   avail_kb="$(df -Pk "${_mbx_shared_root}" 2>/dev/null | awk 'NR==2{print $4+0}')"
   if [ "${avail_kb:-0}" -lt 5242880 ] && [ -x "${_mbx_bin}" ]; then
-    "${_mbx_bin}" cache gc >/dev/null 2>&1 || true
+    MBX_CACHE_DIR="${_mbx_root}/cache" "${_mbx_bin}" gc >/dev/null 2>&1 || true
   fi
 }
 zed_disk_guard() { mbx_disk_guard "$@"; }
 
-# Call at the end of a checkout's work (after zipping deliverable) to free local build trees without touching .mbx.
+# Call at the end of a checkout's work (after zipping deliverable) to free local build trees & managed target without touching .mbx store.
 mbx_cleanup_checkout() {
+  if [ -x "${_mbx_bin}" ]; then
+    MBX_CACHE_DIR="${_mbx_root}/cache" "${_mbx_bin}" clean >/dev/null 2>&1 || true
+  fi
   rm -rf --one-file-system --preserve-root=all "${PWD}/build/cov" "${PWD}/build/cargo" "${PWD}/target" 2>/dev/null || true
   find "${PWD}" -maxdepth 3 -name '*.profraw' -delete 2>/dev/null || true
   mbx_disk_guard
