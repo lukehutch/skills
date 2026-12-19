@@ -1,15 +1,21 @@
 ---
 name: agent-browser-dev
-description: Use `agent-browser` attached to a running Chrome instance (via Chrome DevTools remote debugging) to orchestrate Google Gemini (`gemini.google.com`) workers across all logged-in `/u/<K>/` accounts from ONE single tab via 100% direct same-origin GraphQL & batchexecute APIs (`executeSubscription` + `x-goog-ext-525001261-bin` Protobuf routing header for `4 Neon High` prompts/resumes/new workers/safe `remyConfirmationCard` approvals, `SavedConversationPageQuery`, `UsagePageRefetchQuery`, `MaZiqc`, `hNvQHb`, `NkpXw`, direct `&authuser=<K>` artifact downloads) — zero tab navigation, zero DOM clicking, zero popups, zero minified JS symbols — paired with a Trusted-Types-safe Single-Tab Gemini Fleet Control Panel that permanently occupies the single attached tab.
+description: Orchestrate multi-account Google AI Ultra coding & compute fleets across FIVE coordinated resources: (1) Gemini Web UI (`gemini.google.com`) across all `/u/<K>/` accounts from ONE single tab via 100% direct same-origin GraphQL & batchexecute APIs + Trusted-Types-safe Fleet Control Panel (up to 15 Task workers/Ultra account, always maxed first); (2) `pi` CLI via Gemini API keys (`--provider google`); (3) `pi` CLI via Google AI Ultra 3P OAuth (`--provider google-ai-ultra`, isolated `~/.pi/profiles/<name>`, separate monthly pool); (4) commandline `agy` CLI multi-account OAuth (isolated `HOME=~/.agy/profiles/<name>`, `--no-server`, fallback ONLY once `pi` API + 3P OAuth pools are exhausted); and (5) multi-account Google Colab `--high-mem` (`hm`) farm (isolated `~/.colab/profiles/<name>` per Ultra account for non-PMU builds, tests, fuzzing, coverage, and GPU runs). Always runs a mandatory startup cross-account survey (`fleet_resources.py survey`) detecting missing/expired logins in both directions and prompting exact login commands.
 ---
 
-# Developing, Auditing, and Fixing Software via Gemini Web (`Direct-to-Server` + `Single-Tab Fleet Control Panel`)
+# Multi-Resource AI Ultra Fleet Orchestrator (`Gemini Web UI` + `pi OAuth/API` + `agy CLI` + `Multi-Account Colab Offload`)
 
-This skill documents the **single-tab, direct-to-server** method for orchestrating concurrent Google Gemini (`gemini.google.com`) workers across **all logged-in multi-login accounts (`/u/0/`..`/u/K/`)** using `agent-browser` attached to a real running Chrome instance.
+This skill documents the unified **multi-account, multi-resource** orchestration protocol across all Google AI Ultra accounts using five isolated resource pools:
+
+1. **Tier 1 (Always Maxed First — Slowest Token Burn):** Gemini Web UI (`gemini.google.com`, up to `15` concurrent Task workers per Ultra account) driven from **one single attached Chrome tab** via direct-to-server GraphQL & `batchexecute` APIs (`gemini_backend.py` + Single-Tab Fleet Control Panel).
+2. **Tier 2A (Run IN PARALLEL with Web UI — Separate API Credit Pool):** `pi` CLI via **Gemini API keys** (`--provider google`, per-account `~/.pi/profiles/<name>` or `~/.pi/api-keys/<name>.key`).
+3. **Tier 2B (Run IN PARALLEL with Web UI & 2A — Separate 3P Monthly Pool):** `pi` CLI via **Google AI Ultra OAuth** (`--provider google-ai-ultra`, per-account `--agent-dir ~/.pi/profiles/<name>`, 7-day OAuth renewal, separate pool from BOTH Gemini Web UI and `agy` CLI).
+4. **Tier 3 (Fallback ONLY Once Tier 2A + 2B Have Zero Remaining Credit):** Commandline **`agy` CLI** multi-account OAuth (isolated `HOME=~/.agy/profiles/<name>`, `--no-server --model gemini-4-neon-xhigh`).
+5. **Compute Offload (Parallel NON-PMU Compute ONLY):** Multi-account **Google Colab `--high-mem` (`hm`) farm** (`~/.colab/profiles/<name>`, isolated `CLOUDSDK_CONFIG`, `GOOGLE_APPLICATION_CREDENTIALS`, and `--config sessions.json`, driving up to the max `hm` VMs per Ultra account — typically `5` × `8-core / 50 GB RAM / 226 GB disk` per Ultra account — for heavy builds, fuzzing, test suites, `llvm-cov`, and GPU benchmarks; NEVER for `ZED_BENCH_REQUIRE_PMU=1` hardware-PMU runs).
 
 **Do NOT use multi-tab DOM polling, `MutationObserver` scraping across 40 tabs, manual Download/Stop/Try-Again clicking, or tab reloads.** Gemini Web's Angular/WebChannel frontend drops live streams under background throttling, strands `candState=[1]` turns without a Stop button, and degrades quadratically on long transcripts. Because all `/u/0/`..`/u/K/` accounts share origin `https://gemini.google.com`, **one single attached tab** handles monitoring, quota discovery, `.zip` downloading, zombie aborting, and clean UI replacement across every account and every conversation with zero tab switching and zero focus stealing.
 
-Verified on `agent-browser 0.45.0` and Google Chrome `159` on Linux (X11).
+Verified on `agent-browser 0.45.0`, Google Chrome `159`, `pi`, `agy`, and `google-colab-cli 0.8.1` on Linux (X11).
 
 ### Bundled Scripts (`agent-browser-dev/`)
 
@@ -17,17 +23,132 @@ All executable scripts and the visualizer bundle live directly alongside this sk
 
 | File | Purpose |
 | :--- | :--- |
+| [`agent-browser-dev/fleet_resources.py`](agent-browser-dev/fleet_resources.py) | **Unified Multi-Resource Survey, Login Helper, Priority Dispatcher & Multi-Account Colab Farm** (`survey`, `login <agy\|pi-oauth\|pi-api-key\|colab> <profile>`, `run-pi`, `run-agy`, `dispatch`, `colab <status\|provision\|exec\|reap>`). Enforces the mandatory startup cross-account survey and strict Tier-1 → Tier-2A/2B → Tier-3 dispatch priority. |
 | [`agent-browser-dev/gemini_backend.py`](agent-browser-dev/gemini_backend.py) | 100% zero-tab multi-project direct-to-server CLI controller (`scan`, `quota`, `prompt`, `prompt-batch`, `claim`, `release`, `list-free`, `tag-project`, `approve`, `new-worker`, `audit-effort`, `download`, `abort`, `ack`, `list-convs`, `sync-panel`, `watch --project <proj>`) using `executeSubscription`, `SavedConversationPageQuery`, `UsagePageRefetchQuery`, `useDeleteConversationMutation`, and `batchexecute` RPCs. |
 | [`agent-browser-dev/gemini_panel.py`](agent-browser-dev/gemini_panel.py) | Injector & CLI (`inject`, `status`, `seed`, `eject`) that unwires Gemini Web's Angular UI on the single attached tab and mounts the Trusted-Types-safe Fleet Control Panel visualizer (with `gemini_pool.lock` serialization). |
 | [`agent-browser-dev/gemini_fleet_panel.js`](agent-browser-dev/gemini_fleet_panel.js) | Single-Tab Multi-Project Gemini Fleet Control Panel bundle (compact quota & worker-pool cards, color-coded per-worker project badges removed on session close, `FREE` unnamed slot tracking, `+ worker` / `- worker` pool sizing, live status grid with zero `UNKNOWN` status-loss wipes, `Inspect` modal, `BroadcastChannel` sync, and fail-closed CAPTCHA gate). |
 | [`agent-browser-dev/sandbox_mbx_env.sh`](agent-browser-dev/sandbox_mbx_env.sh) | Project-agnostic multi-project shared-VM Mr. Boxington (`mbx` v2.2.0) setup script so concurrent Rust/C/C++ build trees across multiple projects on the same account VM share one RAM/CPU/PSI scheduler & disk GC while isolating per-project shims, target views, and workdirs. |
 
 **Runtime State & Environment Variables (Never Stored Inside the Skill Repo):**
-- `GEMINI_FLEET_STATE_DIR` (default: `~/.cache/gemini-web-fleet`, mode `0700`): stores atomic flock-protected local state (`gemini_backend_sessions.json`, `gemini_backend_state.json`, `gemini_pool.lock`, `gemini_fleet_state.lock`, and per-project `dispatch_<projName>/` queues).
+- `GEMINI_FLEET_STATE_DIR` (default: `~/.cache/gemini-web-fleet`, mode `0700`): stores atomic flock-protected local state (`gemini_backend_sessions.json`, `gemini_backend_state.json`, `resource_cooldowns.json`, `gemini_pool.lock`, `gemini_fleet_state.lock`, and per-project `dispatch_<projName>/` queues).
+- `AGY_PROFILES_DIR` (default: `~/.agy/profiles`): per-account isolated `HOME` directories (`~/.agy/profiles/gemini<K>`).
+- `PI_PROFILES_DIR` (default: `~/.pi/profiles`) & `PI_API_KEYS_DIR` (default: `~/.pi/api-keys`): per-account `pi` agent directories (`--agent-dir`) storing `google-ai-ultra` OAuth tokens and/or `google` Gemini API keys.
+- `COLAB_PROFILES_DIR` (default: `~/.colab/profiles`): per-account isolated Colab login directories (`gcloud/`, `adc.json`, `sessions.json`).
 - `GEMINI_PROJECT` (optional): default `--project <projName>` namespace for multi-`agy` cooperative watching and claiming.
 - `GEMINI_BROWSER_SESSION` (default: `gemini-pool`): `agent-browser --session` name attached to Chrome.
 - `GEMINI_DEFAULT_MODEL` (default: `4 Neon`) and `GEMINI_DEFAULT_EFFORT` (default: `high` → `THINKING_LEVEL_EXTENDED`).
 - `GEMINI_CONTINUE_PROMPT` (optional): overrides the default autonomous `Continue` resume prompt.
+
+---
+
+## 0. Mandatory Startup Resource Survey & Priority Dispatch Policy
+
+**EVERY time this skill starts (before launching or dispatching work), ALWAYS run the cross-account survey first:**
+
+```bash
+python3 "$FLEET_DIR/fleet_resources.py" survey
+# Optional: resolve Google account emails for Colab ADC dirs too:
+python3 "$FLEET_DIR/fleet_resources.py" survey --resolve-colab-emails
+```
+
+### Bidirectional Setup-Gap Prompting (Mandatory)
+
+`fleet_resources.py survey` reconciles all discovered Ultra accounts across **all five resources** (`web`, `pi-oauth`, `pi-api-key`, `agy`, `colab`) in **both directions**:
+- If Chrome Gemini Web UI shows more Ultra accounts than are configured in `pi-oauth`, `pi-api-key`, `agy`, or `colab` (or any 7-day `pi` `google-ai-ultra` OAuth token has expired), **prompt the user immediately** with the exact copy-paste login commands for each missing/expired account.
+- Conversely, if `~/.agy/profiles/*`, `~/.pi/profiles/*`, or `~/.colab/profiles/*` has Ultra accounts that are NOT logged into Chrome Gemini Web UI (or another service), **prompt the user** to add those Ultra accounts in Chrome (`gemini.google.com` → profile avatar → *Add another account*) or run the missing service login command.
+
+### Strict Token-Burn Priority Order (Enforced by `fleet_resources.py dispatch` & `run-agy`)
+
+| Priority | Resource | Quota Pool | Dispatch Rule |
+| :--- | :--- | :--- | :--- |
+| **1 (Max First)** | **Gemini Web UI** (`gemini_backend.py`) | Web UI Ultra Task pool (slowest token burn) | **ALWAYS saturate ALL available Web UI worker slots first** (up to `15` concurrent Task workers per Ultra account). |
+| **2A (Parallel w/ 1)** | **`pi` via Gemini API Key** (`--provider google`) | AI Studio / Gemini API credit pool | Run **in parallel** with Web UI across all accounts with API key credit (`--model gemini-4-neon:xhigh`). |
+| **2B (Parallel w/ 1 & 2A)** | **`pi` via Google AI Ultra OAuth** (`--provider google-ai-ultra`) | Separate 3P monthly Ultra allowance (independent of Web UI & `agy`) | Run **in parallel** with Web UI and API keys across all `ready` profiles (`--model gemini-4-neon:xhigh`). |
+| **3 (Last Resort)** | **Commandline `agy` CLI** (`~/.agy/profiles/<name>`) | Direct Antigravity CLI 5h/weekly quota | **ONLY use once BOTH Tier 2A (`pi` API keys) and Tier 2B (`pi` 3P OAuth) have zero remaining available credit!** (`fleet_resources.py run-agy` enforces this fail-closed unless `--force` is passed.) |
+| **Offload (Parallel, Non-PMU)** | **Multi-Account Colab `--high-mem` (`hm`) Farm** | Monthly Ultra compute units (`~5,000 CU/mo` per Ultra account) | Offload heavy non-PMU builds, test batteries, fuzzing, `llvm-cov`, and GPU workloads across up to the max `hm` VMs per Ultra account (typically `5` × `8-core / 50 GB RAM / 226 GB disk` per account). **NEVER** run `ZED_BENCH_REQUIRE_PMU=1` hardware-PMU scaling on Colab (keep local Core 0 unloaded for PMU!). |
+
+---
+
+## 0.5 Multi-Account Setup & Driving Commands (`agy`, `pi OAuth`, `pi API Key`, `Colab`)
+
+### (1) Multi-Account `agy` CLI via OAuth (Isolated Per-Account `HOME`)
+
+Each account uses its own isolated profile directory `~/.agy/profiles/<name>` (e.g. `gemini0`, `gemini1`, ...) as `HOME`, while sharing `CARGO_HOME`, `RUSTUP_HOME`, `XDG_CACHE_HOME`, `GIT_CONFIG_GLOBAL`, and symlinking `.gemini/skills -> ~/.gemini/skills`. Setting `DISPLAY=""` + `SSH_CLIENT="127.0.0.1 12345 22"` + `SSH_TTY="/dev/pts/0"` (also handled by `~/bin/agy`) prevents `gnome-keyring` unlock dialogs from hanging headless calls. Always pass `--no-server` so parallel accounts never collide on a shared server socket.
+
+```bash
+# Sign in a new agy account into its own directory:
+python3 "$FLEET_DIR/fleet_resources.py" login agy gemini8
+
+# Check status & live JSON quota (Gemini 5h & weekly remaining %) across all profiles:
+python3 "$FLEET_DIR/fleet_resources.py" survey --skip-web --skip-colab
+
+# Run a non-interactive agy worker (Tier 3 — only allowed after pi API & pi OAuth pools are exhausted):
+python3 "$FLEET_DIR/fleet_resources.py" run-agy gemini2 --prompt-file /tmp/task.txt --cwd /path/to/repo --model gemini-4-neon-xhigh
+```
+
+### (2) Driving `pi` via Google AI Ultra OAuth (`google-ai-ultra`, Separate 3P Pool)
+
+Each account uses its own `--agent-dir ~/.pi/profiles/<name>` (`auth.json` + `models-store.json`). Google's 3P Ultra OAuth session expires every **7 days** (`fleet_resources.py survey` checks readiness via `pi --agent-dir <dir> auth check --provider google-ai-ultra --json` and flags expired logins). Models include `gemini-4-neon:xhigh`, `gemini-4-carbon:high`, `gemini-4-hydrogen:xhigh`, and `gemini-3.5-flash-lite:high`.
+
+```bash
+# Sign in a Google AI Ultra account for pi OAuth (creates ~/.pi/profiles/<name>/auth.json):
+python3 "$FLEET_DIR/fleet_resources.py" login pi-oauth gemini8
+# Equivalent direct command:
+pi --agent-dir "$HOME/.pi/profiles/gemini8" auth login google-ai-ultra
+
+# Drive a non-interactive pi OAuth coding session (runs in parallel with Web UI):
+python3 "$FLEET_DIR/fleet_resources.py" run-pi gemini0 --mode oauth --prompt-file /tmp/task.txt --cwd /path/to/repo --model gemini-4-neon:xhigh
+```
+
+### (3) Driving `pi` via Gemini API Key (`google` Provider)
+
+Store each account's Gemini API key inside its isolated `~/.pi/profiles/<name>/auth.json` (coexists cleanly alongside `google-ai-ultra` OAuth!) or in a `0600`-permission file `~/.pi/api-keys/<name>.key` (never printed or committed).
+
+```bash
+# Save a per-account Gemini API key into ~/.pi/profiles/<name>/auth.json:
+python3 "$FLEET_DIR/fleet_resources.py" login pi-api-key gemini0
+# Equivalent direct command:
+pi --agent-dir "$HOME/.pi/profiles/gemini0" auth login google --api-key
+
+# Drive a non-interactive pi Gemini API-key session (runs in parallel with Web UI & pi OAuth):
+python3 "$FLEET_DIR/fleet_resources.py" run-pi gemini0 --mode api-key --prompt-file /tmp/task.txt --cwd /path/to/repo --model gemini-4-neon:xhigh
+```
+
+### (4) Multi-Account Google Colab Offload (`--high-mem` Farm, Non-PMU Compute Only)
+
+Each Ultra account gets its own completely separate Colab login directory `~/.colab/profiles/<name>/` containing:
+- `gcloud/` (`CLOUDSDK_CONFIG=~/.colab/profiles/<name>/gcloud`)
+- `adc.json` -> `gcloud/application_default_credentials.json` (`GOOGLE_APPLICATION_CREDENTIALS`)
+- `sessions.json` (`colab --auth=adc --config ~/.colab/profiles/<name>/sessions.json`)
+
+See [`colab-offload.md`](colab-offload.md) for full VM shapes, detached job patterns, and budget math. Each Ultra account typically supports up to **`5` `--high-mem` (`8-core / 50 GB RAM / 226 GB disk`, `0.26 CU/hr`)** VMs simultaneously; `fleet_resources.py colab provision` spreads VMs round-robin across all logged-in Ultra accounts and automatically spills to the next Ultra account on `Allocation refused (precondition failed)`.
+
+```bash
+# Log into Colab once per Ultra account (isolated gcloud + ADC + sessions dir):
+python3 "$FLEET_DIR/fleet_resources.py" login colab gemini7
+
+# Check compute unit balances & active VMs across ALL Ultra Colab accounts:
+python3 "$FLEET_DIR/fleet_resources.py" colab status
+
+# Provision up to N high-mem VMs spread across all Ultra accounts (max 5 hm/account):
+python3 "$FLEET_DIR/fleet_resources.py" colab provision --count 15 --max-hm-per-acct 5
+
+# Run a non-PMU build/test/fuzz/coverage command on a Colab VM (refuses ZED_BENCH_REQUIRE_PMU=1!):
+python3 "$FLEET_DIR/fleet_resources.py" colab exec --profile gemini0 --session hm_gemini0_1 --cmd "nproc; free -g; df -h /"
+
+# Always stop VMs when finished so compute units stop burning:
+python3 "$FLEET_DIR/fleet_resources.py" colab reap
+```
+
+### Priority-Ordered Batch Dispatch
+
+```bash
+# Preview assignments (Tier 1 Web UI -> Tier 2A/2B pi API + pi OAuth -> Tier 3 agy fallback):
+python3 "$FLEET_DIR/fleet_resources.py" dispatch --jobs /tmp/jobs.json --project zed --dry-run
+
+# Execute batch dispatch strictly obeying the priority policy:
+python3 "$FLEET_DIR/fleet_resources.py" dispatch --jobs /tmp/jobs.json --project zed --max-parallel 8
+```
 
 ---
 
