@@ -38,12 +38,16 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 HOME = Path.home()
+ENV_FILE = Path(os.environ.get("FLEET_ENV_FILE", str(HOME / ".env")))
 AGY_PROFILES_DIR = Path(os.environ.get("AGY_PROFILES_DIR", str(HOME / ".agy" / "profiles")))
 PI_PROFILES_DIR = Path(os.environ.get("PI_PROFILES_DIR", str(HOME / ".pi" / "profiles")))
+PI_API_PROFILES_DIR = Path(os.environ.get("PI_API_PROFILES_DIR", str(HOME / ".pi" / "api-profiles")))
 PI_API_KEYS_DIR = Path(os.environ.get("PI_API_KEYS_DIR", str(HOME / ".pi" / "api-keys")))
 COLAB_PROFILES_DIR = Path(os.environ.get("COLAB_PROFILES_DIR", str(HOME / ".colab" / "profiles")))
 FLEET_STATE_DIR = Path(os.environ.get("GEMINI_FLEET_STATE_DIR", str(HOME / ".cache" / "gemini-web-fleet")))
 COOLDOWN_FILE = FLEET_STATE_DIR / "resource_cooldowns.json"
+
+ENV_API_KEY_RE = re.compile(r"^\s*(?:export\s+)?(GOOGLE_GEMINI_API_KEY_(\d+))\s*=\s*(.+?)\s*$")
 
 COLAB_SCOPES = (
     "openid,"
@@ -178,6 +182,65 @@ def read_email_hint(profile_dir: Path) -> str | None:
         val = ef.read_text().strip()
         if "@" in val:
             return val.lower()
+    return None
+
+
+def read_env_gemini_api_key_slots() -> list[dict[str, Any]]:
+    """Discover packed `GOOGLE_GEMINI_API_KEY_<i>` entries in `~/.env` (NEVER returns key values!)."""
+    slots: dict[int, str] = {}
+    if ENV_FILE.is_file():
+        try:
+            for ln in ENV_FILE.read_text(errors="replace").splitlines():
+                s = ln.strip()
+                if not s or s.startswith("#"):
+                    continue
+                m = ENV_API_KEY_RE.match(s)
+                if m:
+                    var_name, idx_s, raw_val = m.group(1), m.group(2), m.group(3)
+                    val = raw_val.strip().strip('"').strip("'")
+                    if len(val) >= 10:
+                        slots[int(idx_s)] = var_name
+        except Exception:
+            pass
+    # Also detect any exported GOOGLE_GEMINI_API_KEY_<i> in process env
+    for k, v in os.environ.items():
+        m = re.match(r"^GOOGLE_GEMINI_API_KEY_(\d+)$", k)
+        if m and len(v.strip()) >= 10:
+            slots[int(m.group(1))] = k
+    res = []
+    for idx in sorted(slots):
+        slot_id = f"api{idx}"
+        cd, cd_rem = is_cooled_down("pi-api-key", slot_id)
+        res.append(
+            {
+                "slot": slot_id,
+                "index": idx,
+                "envVar": slots[idx],
+                "source": str(ENV_FILE) if ENV_FILE.is_file() else "env",
+                "ready": True,
+                "cooledDown": cd,
+                "cooldownSec": int(cd_rem),
+            }
+        )
+    return res
+
+
+def _resolve_env_gemini_api_key_secret(slot: str) -> str | None:
+    """Resolve the raw secret for `api<i>` / `<i>` / `GOOGLE_GEMINI_API_KEY_<i>` in-memory ONLY."""
+    m = re.match(r"^(?:GOOGLE_GEMINI_API_KEY_|api|gemini)?(\d+)$", slot.strip())
+    if not m:
+        return None
+    idx = int(m.group(1))
+    var = f"GOOGLE_GEMINI_API_KEY_{idx}"
+    if os.environ.get(var, "").strip():
+        return os.environ[var].strip()
+    if ENV_FILE.is_file():
+        for ln in ENV_FILE.read_text(errors="replace").splitlines():
+            mm = ENV_API_KEY_RE.match(ln.strip())
+            if mm and int(mm.group(2)) == idx:
+                val = mm.group(3).strip().strip('"').strip("'")
+                if len(val) >= 10:
+                    return val
     return None
 
 
@@ -478,12 +541,17 @@ def run_survey(
         agy_res = [f.result() for f in agy_futs]
         colab_res = [f.result() for f in colab_futs]
 
-    # Also note env GEMINI_API_KEY and standalone ~/.pi/api-keys/*.key files
+    # Discover packed GOOGLE_GEMINI_API_KEY_<i> entries in ~/.env (indices 0..n-1; independent of web u/<K>)
+    env_api_slots = read_env_gemini_api_key_slots()
     env_gemini_key = bool(os.environ.get("GEMINI_API_KEY"))
     extra_key_files = (
         sorted(p.stem for p in PI_API_KEYS_DIR.glob("*.key") if p.stat().st_size > 10)
         if PI_API_KEYS_DIR.is_dir()
         else []
+    )
+    pi_auth_api_profs = [p["profile"] for p in pi_res if p["apiReady"]]
+    total_api_keys_configured = len(env_api_slots) + len(
+        [p for p in pi_auth_api_profs if f"api{re.sub(r'[^0-9]', '', p)}" not in {s["slot"] for s in env_api_slots}]
     )
 
     # Cross-resource reconciliation: determine target Ultra account count & known emails
@@ -507,6 +575,7 @@ def run_survey(
         len(web_ultra),
         len(all_emails),
         len(all_profile_names),
+        total_api_keys_configured,
         sum(1 for p in pi_res if p["oauthReady"]),
         sum(1 for a in agy_res if a["signedIn"]),
         sum(1 for c in colab_res if c["hasAdc"]),
@@ -527,7 +596,7 @@ def run_survey(
     setup_prompts: list[dict[str, str]] = []
     script_ref = f"python3 {SCRIPT_DIR / 'fleet_resources.py'}"
 
-    # Check if web UI has fewer Ultra logins than CLI/Colab profiles
+    # Check if web UI has fewer Ultra logins than CLI/API/Colab profiles
     web_emails = {a["email"] for a in web_ultra if a.get("email")}
     if len(web_ultra) < target_ultra_count:
         missing_web = [e for e in all_emails if e not in web_emails]
@@ -536,13 +605,33 @@ def run_survey(
                 "service": "web",
                 "reason": (
                     f"Chrome Gemini Web UI has {len(web_ultra)} Ultra account(s), but {target_ultra_count} "
-                    f"accounts are known across CLI/Colab profiles"
+                    f"accounts are known across CLI/API/Colab profiles"
                     + (f" (missing in Chrome: {', '.join(missing_web)})" if missing_web else "")
                 ),
                 "command": (
                     "Open https://gemini.google.com in your attached Chrome window -> click profile avatar -> "
                     "Add another account for each missing Ultra login, then re-run: "
                     f"python3 {SCRIPT_DIR / 'gemini_backend.py'} quota"
+                ),
+            }
+        )
+
+    # Packed Gemini API keys in ~/.env (GOOGLE_GEMINI_API_KEY_0..N-1; $100/mo AI Studio promo credit each)
+    if total_api_keys_configured < target_ultra_count:
+        missing_n = target_ultra_count - total_api_keys_configured
+        next_idx = len(env_api_slots)
+        setup_prompts.append(
+            {
+                "service": "pi-api-key",
+                "reason": (
+                    f"{total_api_keys_configured}/{target_ultra_count} packed Gemini API keys configured in "
+                    f"{ENV_FILE} ({missing_n} more Ultra account(s) can unlock another $100/mo free AI Studio "
+                    "promo credit: sign up on aistudio.google.com, add billing + non-recurring $5, link billing "
+                    "to a new API key, accept the $100/mo promo offer)"
+                ),
+                "command": (
+                    f"Append GOOGLE_GEMINI_API_KEY_{next_idx}=<key> (through _{target_ultra_count - 1}) "
+                    f"to {ENV_FILE} (chmod 600 {ENV_FILE})"
                 ),
             }
         )
@@ -556,17 +645,8 @@ def run_survey(
                 {
                     "service": "pi-oauth",
                     "profile": prof,
-                    "reason": f"pi Google AI Ultra OAuth missing/expired for {prof}{em_tag}: {why}",
+                    "reason": f"pi Google AI Ultra OAuth ($100/mo x 12mo 3P credit) missing/expired for {prof}{em_tag}: {why}",
                     "command": f"{script_ref} login pi-oauth {prof}",
-                }
-            )
-        if prof not in pi_by or not pi_by[prof]["apiReady"]:
-            setup_prompts.append(
-                {
-                    "service": "pi-api-key",
-                    "profile": prof,
-                    "reason": f"pi Gemini API key not configured for {prof}{em_tag} (separate paid/free AI Studio credit pool)",
-                    "command": f"{script_ref} login pi-api-key {prof}",
                 }
             )
         if prof not in agy_by or not agy_by[prof]["signedIn"]:
@@ -588,7 +668,10 @@ def run_survey(
                 }
             )
 
-    ready_pi_api = [p["profile"] for p in pi_res if p["apiReady"] and not p["apiCooledDown"]]
+    ready_pi_api = [s["slot"] for s in env_api_slots if s["ready"] and not s["cooledDown"]]
+    for p in pi_res:
+        if p["apiReady"] and not p["apiCooledDown"] and p["profile"] not in ready_pi_api:
+            ready_pi_api.append(p["profile"])
     ready_pi_oauth = [p["profile"] for p in pi_res if p["oauthReady"] and not p["oauthCooledDown"]]
     ready_agy = [a["profile"] for a in agy_res if a["hasGeminiQuota"]]
     ready_colab = [c["profile"] for c in colab_res if c["hasAdc"] and not c.get("liveErr")]
@@ -600,6 +683,7 @@ def run_survey(
         "expectedProfiles": expected_profiles,
         "web": web,
         "pi": pi_res,
+        "piApiEnvSlots": env_api_slots,
         "envGeminiApiKey": env_gemini_key,
         "extraApiKeyFiles": extra_key_files,
         "agy": agy_res,
@@ -641,15 +725,17 @@ def print_survey_human(rep: dict[str, Any]) -> None:
     print()
 
     print("[Lane B1 — IN PARALLEL WITH WEB UI] pi CLI (Gemini API Key + 3P Ultra OAuth AT THE SAME TIME):")
-    print(f"  Env GEMINI_API_KEY set: {rep['envGeminiApiKey']} | Extra key files: {rep['extraApiKeyFiles']}")
+    api_slots = rep.get("piApiEnvSlots", [])
+    print(f"  Packed ~/.env API keys ($100/mo AI Studio promo each; indices independent of web u/<K>): {len(api_slots)}/{rep['targetUltraCount']}")
+    for s in api_slots:
+        st = f"COOLDOWN({s['cooldownSec']}s)" if s["cooledDown"] else "READY"
+        print(f"    {s['slot']:8s} ({s['envVar']}): {st}")
+    print(f"  pi 3P Ultra OAuth profiles ($100/mo x 12mo separate from Web UI & agy):")
     for p in rep["pi"]:
         oauth_s = "READY" if p["oauthReady"] else f"MISSING({p['oauthReason']})"
         if p["oauthCooledDown"]:
             oauth_s = f"COOLDOWN({p['oauthCooldownSec']}s)"
-        api_s = f"READY({p['apiSource']})" if p["apiReady"] else "NOT_SET"
-        if p["apiCooledDown"]:
-            api_s = f"COOLDOWN({p['apiCooldownSec']}s)"
-        print(f"  {p['profile']:8s}: pi-oauth={oauth_s:22s} | pi-api-key={api_s}")
+        print(f"    {p['profile']:8s}: pi-oauth={oauth_s}")
     print()
 
     print("[Lane B2 — IN PARALLEL WITH WEB UI AFTER B1 EXHAUSTED] agy CLI (1 Worker Per Account):")
@@ -808,16 +894,29 @@ def run_pi_session(
     timeout_s: int = 1800,
     json_mode: bool = False,
 ) -> dict[str, Any]:
-    pdir = PI_PROFILES_DIR / profile
-    if not pdir.is_dir():
-        return {"ok": False, "error": f"pi profile dir missing: {pdir}"}
     provider = "google-ai-ultra" if mode == "oauth" else "google"
     use_model = model or (DEFAULT_PI_OAUTH_MODEL if mode == "oauth" else DEFAULT_PI_API_MODEL)
     env = os.environ.copy()
-    if mode == "api-key":
-        kf = PI_API_KEYS_DIR / f"{profile}.key"
-        if kf.is_file() and kf.stat().st_size > 10:
-            env["GEMINI_API_KEY"] = kf.read_text().strip()
+    if mode == "oauth":
+        pdir = PI_PROFILES_DIR / profile
+        if not pdir.is_dir():
+            return {"ok": False, "error": f"pi OAuth profile dir missing: {pdir}"}
+    else:
+        # API-key mode: resolve packed GOOGLE_GEMINI_API_KEY_<i> from ~/.env first (never printed!),
+        # isolating agent dir under ~/.pi/api-profiles/<slot> so API sessions run concurrently with OAuth.
+        secret = _resolve_env_gemini_api_key_secret(profile)
+        if secret:
+            env["GEMINI_API_KEY"] = secret
+            pdir = PI_API_PROFILES_DIR / profile
+            pdir.mkdir(parents=True, exist_ok=True)
+        else:
+            pdir = PI_PROFILES_DIR / profile
+            kf = PI_API_KEYS_DIR / f"{profile}.key"
+            if kf.is_file() and kf.stat().st_size > 10:
+                env["GEMINI_API_KEY"] = kf.read_text().strip()
+                pdir.mkdir(parents=True, exist_ok=True)
+            elif not pdir.is_dir():
+                return {"ok": False, "error": f"No GOOGLE_GEMINI_API_KEY_* in {ENV_FILE} or pi profile dir for '{profile}'"}
     cmd = [
         pi_bin(),
         "--agent-dir",
@@ -866,14 +965,15 @@ def run_agy_session(
     if not force:
         # Strict priority guard: do NOT burn commandline agy credits while pi-api-key or pi-oauth has credit!
         pi_profs = [probe_pi_profile(d) for d in list_profile_dirs(PI_PROFILES_DIR)]
-        avail_api = [p["profile"] for p in pi_profs if p["apiReady"] and not p["apiCooledDown"]]
+        env_api = [s["slot"] for s in read_env_gemini_api_key_slots() if not s["cooledDown"]]
+        avail_api = env_api + [p["profile"] for p in pi_profs if p["apiReady"] and not p["apiCooledDown"]]
         avail_oauth = [p["profile"] for p in pi_profs if p["oauthReady"] and not p["oauthCooledDown"]]
         if avail_api or avail_oauth or os.environ.get("GEMINI_API_KEY"):
             return {
                 "ok": False,
                 "refused": "priority_policy",
                 "error": (
-                    "Refused to spend Tier-3 commandline `agy` quota while Tier-2 `pi` credits remain "
+                    "Refused to spend Lane-B2 commandline `agy` quota while Lane-B1 `pi` credits remain "
                     f"(pi-api-key={avail_api}, pi-oauth={avail_oauth}). Exhaust pi API & 3P OAuth first "
                     "or pass --force to override."
                 ),

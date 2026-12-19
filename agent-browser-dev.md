@@ -30,8 +30,9 @@ All executable scripts and the visualizer bundle live directly alongside this sk
 
 **Runtime State & Environment Variables (Never Stored Inside the Skill Repo):**
 - `GEMINI_FLEET_STATE_DIR` (default: `~/.cache/gemini-web-fleet`, mode `0700`): stores atomic flock-protected local state (`gemini_backend_sessions.json`, `gemini_backend_state.json`, `resource_cooldowns.json`, `gemini_pool.lock`, `gemini_fleet_state.lock`, and per-project `dispatch_<projName>/` queues).
+- `FLEET_ENV_FILE` (default: `~/.env`, mode `0600`): packed per-account Gemini API keys stored as `GOOGLE_GEMINI_API_KEY_0=...`, `GOOGLE_GEMINI_API_KEY_1=...`, ..., `GOOGLE_GEMINI_API_KEY_<n-1>=...` (packed `0..n-1`; indices do NOT need to match Chrome `/u/<K>/` web session indices).
 - `AGY_PROFILES_DIR` (default: `~/.agy/profiles`): per-account isolated `HOME` directories (`~/.agy/profiles/gemini<K>`).
-- `PI_PROFILES_DIR` (default: `~/.pi/profiles`) & `PI_API_KEYS_DIR` (default: `~/.pi/api-keys`): per-account `pi` agent directories (`--agent-dir`) storing `google-ai-ultra` OAuth tokens and/or `google` Gemini API keys.
+- `PI_PROFILES_DIR` (default: `~/.pi/profiles`) & `PI_API_PROFILES_DIR` (default: `~/.pi/api-profiles`): per-account `pi` agent directories (`--agent-dir`) isolating `google-ai-ultra` OAuth sessions from concurrent `google` API-key sessions.
 - `COLAB_PROFILES_DIR` (default: `~/.colab/profiles`): per-account isolated Colab login directories (`gcloud/`, `adc.json`, `sessions.json`).
 - `GEMINI_PROJECT` (optional): default `--project <projName>` namespace for multi-`agy` cooperative watching and claiming.
 - `GEMINI_BROWSER_SESSION` (default: `gemini-pool`): `agent-browser --session` name attached to Chrome.
@@ -56,16 +57,23 @@ python3 "$FLEET_DIR/fleet_resources.py" survey --resolve-colab-emails
 - If Chrome Gemini Web UI shows more Ultra accounts than are configured in `pi-oauth`, `pi-api-key`, `agy`, or `colab` (or any 7-day `pi` `google-ai-ultra` OAuth token has expired), **prompt the user immediately** with the exact copy-paste login commands for each missing/expired account.
 - Conversely, if `~/.agy/profiles/*`, `~/.pi/profiles/*`, or `~/.colab/profiles/*` has Ultra accounts that are NOT logged into Chrome Gemini Web UI (or another service), **prompt the user** to add those Ultra accounts in Chrome (`gemini.google.com` → profile avatar → *Add another account*) or run the missing service login command.
 
-### Simultaneous Parallel Multi-Lane Policy (Enforced by `fleet_resources.py dispatch` & `run-agy`)
+### Simultaneous Parallel Multi-Lane Policy & Four Separate Credit Pools Per Ultra Account
+
+Each Google AI Ultra account unlocks **four completely separate LLM allowance pools** plus cheap cloud compute via Colab:
+1. **Gemini Web UI** (`gemini.google.com`, up to 15 concurrent Task workers / Ultra account): separate Web UI allowance — burns tokens so slowly it is almost impossible to exhaust.
+2. **`pi` (3rd-party harness) via OAuth (`google-ai-ultra`):** **$100/month free credit for 12 months** per Ultra account — **completely separate** from BOTH `agy` CLI and Web UI (7-day OAuth renewal).
+3. **`pi` via Gemini API Key (`google`):** **ANOTHER free $100/month credit** per account via Google AI Studio (stored packed in `~/.env` as `GOOGLE_GEMINI_API_KEY_0` .. `GOOGLE_GEMINI_API_KEY_<n-1>`).
+4. **Commandline `agy` CLI (`~/.agy/profiles/gemini<K>`):** separate Antigravity CLI 5h/weekly allowance.
+5. **Google Colab (`~/.colab/profiles/gemini<K>`):** included with Ultra accounts (`~5,000 CU/mo` per account); does NOT run LLM tasks, but offloads CPU- and GPU-intensive (non-PMU) jobs to very cheap cloud VMs.
 
 **Do NOT wait for browser-backed slots to overflow before launching `pi` or `agy`!** Always run **Lane A (Browser Web UI)** AND **Lane B (CLI/API)** simultaneously in parallel:
 
 | Lane | Resource | Quota Pool | Dispatch Rule |
 | :--- | :--- | :--- | :--- |
 | **Lane A (ALWAYS ON)** | **Gemini Web UI** (`gemini_backend.py`) | Web UI Ultra Task pool (almost impossible to exhaust) | **ALWAYS keep ALL available browser-backed slots saturated** (up to `15` concurrent Task workers per Ultra account). |
-| **Lane B — Stage B1 (PARALLEL w/ Lane A)** | **`pi` via Gemini API Key** (`--provider google`) **+** **`pi` via Google AI Ultra OAuth** (`--provider google-ai-ultra`) | Separate AI Studio API credit pool + separate 3P monthly Ultra allowance (both independent of Web UI & `agy`) | **Run AT THE SAME TIME as Lane A** across all accounts with API credit and 3P OAuth credit until BOTH pools are exhausted (`--model gemini-4-neon:xhigh`). |
+| **Lane B — Stage B1 (PARALLEL w/ Lane A)** | **`pi` via Gemini API Key** (`--provider google`, `~/.env` `GOOGLE_GEMINI_API_KEY_<i>`) **+** **`pi` via Google AI Ultra OAuth** (`--provider google-ai-ultra`) | **$100/mo** AI Studio API promo credit **+** **$100/mo × 12mo** 3P Ultra OAuth credit (both independent of Web UI & `agy`) | **Run AT THE SAME TIME as Lane A** across all accounts with API credit and 3P OAuth credit until BOTH pools are exhausted (`--model gemini-4-neon:xhigh`). |
 | **Lane B — Stage B2 (PARALLEL w/ Lane A after B1 exhausted)** | **Commandline `agy` CLI** (`~/.agy/profiles/<name>`) | Direct Antigravity CLI 5h/weekly quota | **Automatically switch Lane B here once BOTH `pi` API keys and `pi` 3P OAuth have zero remaining credit**, spawning parallel `agy` worker sessions (1 per distinct account with `> 0%` Gemini quota) **in parallel with Lane A**. (`fleet_resources.py run-agy` enforces this fail-closed unless `--force` is passed.) |
-| **Compute Offload (PARALLEL, Non-PMU)** | **Multi-Account Colab `--high-mem` (`hm`) Farm** | Monthly Ultra compute units (`~5,000 CU/mo` per Ultra account) | Offload heavy non-PMU builds, test batteries, fuzzing, `llvm-cov`, and GPU workloads across up to the max `hm` VMs per Ultra account (typically `5` × `8-core / 50 GB RAM / 226 GB disk` per account). **NEVER** run `ZED_BENCH_REQUIRE_PMU=1` hardware-PMU scaling on Colab (keep local Core 0 unloaded for PMU!). |
+| **Compute Offload (PARALLEL, Non-PMU)** | **Multi-Account Colab `--high-mem` (`hm`) Farm** | Monthly Ultra compute units (`~5,000 CU/mo` per Ultra account) | Offload heavy non-PMU CPU/GPU jobs (builds, test batteries, fuzzing, `llvm-cov`, GPU benchmarks) across up to the max `hm` VMs per Ultra account (typically `5` × `8-core / 50 GB RAM / 226 GB disk` at `0.26 CU/hr`). **NEVER** run `ZED_BENCH_REQUIRE_PMU=1` hardware-PMU scaling on Colab (keep local Core 0 unloaded for PMU!). |
 
 ---
 
@@ -86,9 +94,9 @@ python3 "$FLEET_DIR/fleet_resources.py" survey --skip-web --skip-colab
 python3 "$FLEET_DIR/fleet_resources.py" run-agy gemini2 --prompt-file /tmp/task.txt --cwd /path/to/repo --model gemini-4-neon-xhigh
 ```
 
-### (2) Driving `pi` via Google AI Ultra OAuth (`google-ai-ultra`, Separate 3P Pool)
+### (2) Driving `pi` via Google AI Ultra OAuth (`google-ai-ultra`, $100/mo × 12mo Separate 3P Pool)
 
-Each account uses its own `--agent-dir ~/.pi/profiles/<name>` (`auth.json` + `models-store.json`). Google's 3P Ultra OAuth session expires every **7 days** (`fleet_resources.py survey` checks readiness via `pi --agent-dir <dir> auth check --provider google-ai-ultra --json` and flags expired logins). Models include `gemini-4-neon:xhigh`, `gemini-4-carbon:high`, `gemini-4-hydrogen:xhigh`, and `gemini-3.5-flash-lite:high`.
+Each Ultra account gets **$100/month free credit for 12 months** in 3rd-party harnesses like `pi` — completely separate from both the `agy` CLI allowance and the Gemini Web UI allowance! Each account uses its own `--agent-dir ~/.pi/profiles/<name>` (`auth.json` + `models-store.json`). Google's 3P Ultra OAuth session expires every **7 days** (`fleet_resources.py survey` checks readiness via `pi --agent-dir <dir> auth check --provider google-ai-ultra --json` and flags expired logins). Models include `gemini-4-neon:xhigh`, `gemini-4-carbon:high`, `gemini-4-hydrogen:xhigh`, and `gemini-3.5-flash-lite:high`.
 
 ```bash
 # Sign in a Google AI Ultra account for pi OAuth (creates ~/.pi/profiles/<name>/auth.json):
@@ -96,22 +104,30 @@ python3 "$FLEET_DIR/fleet_resources.py" login pi-oauth gemini8
 # Equivalent direct command:
 pi --agent-dir "$HOME/.pi/profiles/gemini8" auth login google-ai-ultra
 
-# Drive a non-interactive pi OAuth coding session (runs in parallel with Web UI):
+# Drive a non-interactive pi OAuth coding session (runs AT THE SAME TIME in parallel with Web UI):
 python3 "$FLEET_DIR/fleet_resources.py" run-pi gemini0 --mode oauth --prompt-file /tmp/task.txt --cwd /path/to/repo --model gemini-4-neon:xhigh
 ```
 
-### (3) Driving `pi` via Gemini API Key (`google` Provider)
+### (3) Driving `pi` via Gemini API Key (`google` Provider — Another Free $100/mo AI Studio Credit!)
 
-Store each account's Gemini API key inside its isolated `~/.pi/profiles/<name>/auth.json` (coexists cleanly alongside `google-ai-ultra` OAuth!) or in a `0600`-permission file `~/.pi/api-keys/<name>.key` (never printed or committed).
+**How to unlock the extra $100/month free API credit per Ultra account:**
+1. Sign up on **Google AI Studio** (`https://aistudio.google.com`) with the Google AI Ultra account.
+2. Add a Cloud Billing account and fund it with a **non-recurring $5**.
+3. **Link** the billing account to a **new API key**.
+4. Accept the AI Studio UI promo popup granting **another free $100/month credit** via that API key.
+5. **Where to store the keys:** Put them in **`~/.env`** (`chmod 600 ~/.env`, NEVER committed or printed!) as **packed** environment variables `GOOGLE_GEMINI_API_KEY_0`, `GOOGLE_GEMINI_API_KEY_1`, ..., `GOOGLE_GEMINI_API_KEY_<n-1>` (packed `0..(n-1)`; these indices do **not** need to match Chrome `/u/<K>/` web session indices):
+   ```bash
+   # ~/.env (chmod 600 ~/.env)
+   GOOGLE_GEMINI_API_KEY_0=AIza...
+   GOOGLE_GEMINI_API_KEY_1=AIza...
+   # ... through GOOGLE_GEMINI_API_KEY_<n-1>
+   ```
+
+`fleet_resources.py` auto-discovers all packed `GOOGLE_GEMINI_API_KEY_<i>` entries in `~/.env` (never printing key values!), resolves the secret ephemerally into the child `pi` subprocess's `GEMINI_API_KEY` env var, and isolates each API session under `--agent-dir ~/.pi/api-profiles/api<i>` so API sessions run concurrently alongside `pi` OAuth sessions and Web UI slots with zero contention:
 
 ```bash
-# Save a per-account Gemini API key into ~/.pi/profiles/<name>/auth.json:
-python3 "$FLEET_DIR/fleet_resources.py" login pi-api-key gemini0
-# Equivalent direct command:
-pi --agent-dir "$HOME/.pi/profiles/gemini0" auth login google --api-key
-
-# Drive a non-interactive pi Gemini API-key session (runs in parallel with Web UI & pi OAuth):
-python3 "$FLEET_DIR/fleet_resources.py" run-pi gemini0 --mode api-key --prompt-file /tmp/task.txt --cwd /path/to/repo --model gemini-4-neon:xhigh
+# Drive a non-interactive pi Gemini API-key session using packed slot api0 (= GOOGLE_GEMINI_API_KEY_0 in ~/.env):
+python3 "$FLEET_DIR/fleet_resources.py" run-pi api0 --mode api-key --prompt-file /tmp/task.txt --cwd /path/to/repo --model gemini-4-neon:xhigh
 ```
 
 ### (4) Multi-Account Google Colab Offload (`--high-mem` Farm, Non-PMU Compute Only)
