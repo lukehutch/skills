@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
 """
-Unified Multi-Resource Fleet Survey, Auth Helper, Priority Dispatcher & Multi-Account Colab Farm.
+Unified Multi-Resource Fleet Survey, Auth Helper, Parallel Multi-Lane Dispatcher & Colab Farm.
 
 Coordinates ALL five compute & coding-agent resources across every Google AI Ultra account:
-  1. Tier 1 (ALWAYS MAXED FIRST — slowest token burn):
-       Gemini Web UI (`gemini_backend.py`, up to 15 concurrent Task workers per Ultra account)
-  2. Tier 2A (RUN IN PARALLEL WITH WEB UI — separate API pool):
-       `pi` CLI via Gemini API Key (`--provider google`, `~/.pi/profiles/<name>` or `~/.pi/api-keys/<name>.key`)
-  3. Tier 2B (RUN IN PARALLEL WITH WEB UI & 2A — separate 3P monthly pool from Web UI & `agy`):
-       `pi` CLI via Google AI Ultra OAuth (`--provider google-ai-ultra`, `~/.pi/profiles/<name>`, 7-day OAuth)
-  4. Tier 3 (FALLBACK ONLY WHEN TIER 2A + 2B HAVE ZERO AVAILABLE CREDIT):
-       Commandline `agy` multi-account OAuth (`~/.agy/profiles/<name>`, isolated HOME, `--no-server`)
-  5. Offload Compute (PARALLEL NON-PMU COMPUTE ONLY — builds, tests, fuzzing, llvm-cov, GPU):
-       Multi-account Google Colab `--high-mem` (`hm`) farm (`~/.colab/profiles/<name>`, isolated
-       `CLOUDSDK_CONFIG`, `GOOGLE_APPLICATION_CREDENTIALS`, and `--config sessions.json`; up to 5 `hm`
-       VMs per Ultra account; NEVER for `ZED_BENCH_REQUIRE_PMU=1` hardware-PMU scaling runs!).
+  - Lane A (ALWAYS ON — max out all browser-backed slots continuously; almost impossible to exhaust):
+      Gemini Web UI (`gemini_backend.py`, up to 15 concurrent Task workers per Ultra account)
+  - Lane B (RUNS SIMULTANEOUSLY IN PARALLEL WITH LANE A — two-stage parallel CLI/API lane):
+      * Stage B1 (active FIRST, in parallel with Web UI): run BOTH `pi` Gemini API Key (`--provider google`)
+        AND `pi` Google AI Ultra 3P OAuth (`--provider google-ai-ultra`) sessions AT THE SAME TIME across
+        all accounts until BOTH pools are exhausted (both are separate pools from Web UI and `agy`).
+      * Stage B2 (active ONCE Stage B1 is exhausted, STILL in parallel with Web UI): switch Lane B to
+        parallel commandline `agy` worker sessions, each logged into a distinct account
+        (`~/.agy/profiles/<name>`, isolated HOME, `--no-server`).
+  - Offload Compute (PARALLEL NON-PMU COMPUTE ONLY — builds, tests, fuzzing, llvm-cov, GPU):
+      Multi-account Google Colab `--high-mem` (`hm`) farm (`~/.colab/profiles/<name>`, isolated
+      `CLOUDSDK_CONFIG`, `GOOGLE_APPLICATION_CREDENTIALS`, and `--config sessions.json`; up to 5 `hm`
+      VMs per Ultra account; NEVER for `ZED_BENCH_REQUIRE_PMU=1` hardware-PMU scaling runs!).
 
 Security: NEVER prints or logs OAuth tokens, refresh tokens, cookies, or API keys.
 """
@@ -625,7 +626,7 @@ def print_survey_human(rep: dict[str, Any]) -> None:
     print()
 
     web = rep["web"]
-    print(f"[Tier 1 — ALWAYS MAX FIRST] Gemini Web UI (source={web['source']}):")
+    print(f"[Lane A — ALWAYS ON] Gemini Web UI (source={web['source']}):")
     if web.get("error"):
         print(f"  note: {web['error']}")
     for a in web.get("accounts", []):
@@ -639,7 +640,7 @@ def print_survey_human(rep: dict[str, Any]) -> None:
     print(f"  => Max concurrent Web UI slots: {ps['tier1_webUiMaxSlots']} across {ps['tier1_webUltraAccounts']} Ultra account(s)")
     print()
 
-    print("[Tier 2A + 2B — RUN IN PARALLEL WITH WEB UI] pi CLI (Gemini API Key + 3P Ultra OAuth):")
+    print("[Lane B1 — IN PARALLEL WITH WEB UI] pi CLI (Gemini API Key + 3P Ultra OAuth AT THE SAME TIME):")
     print(f"  Env GEMINI_API_KEY set: {rep['envGeminiApiKey']} | Extra key files: {rep['extraApiKeyFiles']}")
     for p in rep["pi"]:
         oauth_s = "READY" if p["oauthReady"] else f"MISSING({p['oauthReason']})"
@@ -651,7 +652,7 @@ def print_survey_human(rep: dict[str, Any]) -> None:
         print(f"  {p['profile']:8s}: pi-oauth={oauth_s:22s} | pi-api-key={api_s}")
     print()
 
-    print("[Tier 3 — FALLBACK ONLY AFTER TIER 2A + 2B EXHAUSTED] agy CLI Multi-Account:")
+    print("[Lane B2 — IN PARALLEL WITH WEB UI AFTER B1 EXHAUSTED] agy CLI (1 Worker Per Account):")
     for a in rep["agy"]:
         if not a["signedIn"]:
             print(f"  {a['profile']:8s}: NOT_SIGNED_IN ({a.get('statusErr')})")
@@ -929,9 +930,13 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     remaining = list(jobs)
     plan: list[dict[str, Any]] = []
 
-    # Tier 1: Max out ALL free Gemini Web UI workers first (if not --skip-web)
+    # Build BOTH parallel lanes simultaneously:
+    #   Lane A (always active): all free Gemini Web UI slots (up to 15/Ultra account)
+    #   Lane B (active AT THE SAME TIME in parallel with Lane A):
+    #     - Stage B1: all ready pi-api-key + pi-oauth profiles concurrently until BOTH are exhausted
+    #     - Stage B2: once B1 has 0 ready profiles, switch Lane B to parallel agy sessions (1 per account)
+    lane_a_targets: list[dict[str, Any]] = []
     if not args.skip_web and ps["tier1_webUltraAccounts"] > 0:
-        free_slots: list[dict[str, Any]] = []
         try:
             r = subprocess.run(
                 [sys.executable, str(SCRIPT_DIR / "gemini_backend.py"), "list-free", "--json"],
@@ -940,38 +945,38 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                 timeout=20,
             )
             if r.returncode == 0 and r.stdout.strip().startswith("["):
-                free_slots = json.loads(r.stdout)
+                for slot in json.loads(r.stdout):
+                    lane_a_targets.append({"lane": "A_web", "target": slot.get("name")})
         except Exception:
-            free_slots = []
-        for slot in free_slots:
-            if not remaining:
-                break
-            job = remaining.pop(0)
-            plan.append({"tier": "1_web", "target": slot.get("name"), "job": job})
+            pass
 
-    # Tier 2A + 2B IN PARALLEL: pi API keys + pi Google AI Ultra OAuth (separate pools!)
-    tier2_workers: list[tuple[str, str]] = []
+    lane_b_targets: list[dict[str, Any]] = []
     for p in ps["tier2a_piApiKeyReady"]:
-        tier2_workers.append(("pi-api-key", p))
+        lane_b_targets.append({"lane": "B1_pi-api-key", "service": "pi-api-key", "profile": p})
     for p in ps["tier2b_piOAuthReady"]:
-        tier2_workers.append(("pi-oauth", p))
+        lane_b_targets.append({"lane": "B1_pi-oauth", "service": "pi-oauth", "profile": p})
+    if not lane_b_targets and not survey["envGeminiApiKey"]:
+        for p in ps["tier3_agyQuotaReady"]:
+            lane_b_targets.append({"lane": "B2_agy", "service": "agy", "profile": p})
 
-    if tier2_workers and remaining:
-        for i, job in enumerate(list(remaining)):
-            if i >= len(tier2_workers) * args.max_queue_per_profile:
-                break
-            svc, prof = tier2_workers[i % len(tier2_workers)]
-            plan.append({"tier": f"2_{svc}", "service": svc, "profile": prof, "job": job})
-            remaining.pop(0)
-
-    # Tier 3: ONLY when NO Tier-2A/2B pi credits remain!
-    if remaining and not tier2_workers and not survey["envGeminiApiKey"]:
-        for i, job in enumerate(list(remaining)):
-            if not ps["tier3_agyQuotaReady"]:
-                break
-            prof = ps["tier3_agyQuotaReady"][i % len(ps["tier3_agyQuotaReady"])]
-            plan.append({"tier": "3_agy", "service": "agy", "profile": prof, "job": job})
-            remaining.pop(0)
+    # Interleave assignments across Lane A (Web UI) AND Lane B (pi API+OAuth, or agy once B1 exhausted)
+    # AT THE SAME TIME so browser slots and parallel CLI/API sessions run concurrently from job #1!
+    a_idx, b_idx = 0, 0
+    b_cap = len(lane_b_targets) * max(1, args.max_queue_per_profile)
+    while remaining:
+        assigned_any = False
+        if a_idx < len(lane_a_targets) and remaining:
+            t = lane_a_targets[a_idx]
+            a_idx += 1
+            plan.append({**t, "tier": t["lane"], "job": remaining.pop(0)})
+            assigned_any = True
+        if b_idx < b_cap and lane_b_targets and remaining:
+            t = lane_b_targets[b_idx % len(lane_b_targets)]
+            b_idx += 1
+            plan.append({**t, "tier": t["lane"], "job": remaining.pop(0)})
+            assigned_any = True
+        if not assigned_any:
+            break
 
     print(
         json.dumps(
@@ -1000,7 +1005,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             job = item["job"]
             prompt = _read_prompt(job.get("prompt"), job.get("promptFile"))
             cwd = job.get("cwd") or args.cwd
-            if item["tier"] == "1_web":
+            if item["tier"] == "A_web":
                 # Hand off to gemini_backend.py claim/prompt
                 tf = FLEET_STATE_DIR / f"dispatch_web_{int(time.time())}_{idx}.prompt.txt"
                 tf.write_text(prompt)
