@@ -1030,17 +1030,58 @@ RESUME_TAIL_RE = re.compile(
     re.I,
 )
 
+DISK_FULL_RE = re.compile(
+    r"(?:no\s+space\s+left\s+on\s+device"
+    r"|enospc"
+    r"|disk\s+(?:exhaustion|shortage|full|space\s+shortage|space\s+is\s+exhausted)"
+    r"|exhausted\s+vm\s+disk\s+space"
+    r"|out\s+of\s+disk\s+space"
+    r"|free\s+inodes"
+    r"|/dev/vdb[^\n]{0,80}(?:100%|48\s*k|0\s*(?:b|k|m|bytes?)\s*(?:avail|free))"
+    r"|clearing\s+space\s+on\s+your\s+(?:disk|device)"
+    r"|freeing\s+space\s+on\s+your\s+disk)",
+    re.I,
+)
+
+
+def build_account_janitor_prompt(acct: int) -> str:
+    """Build an allowlist-guarded shared-VM disk janitor prompt for account `acct`.
+
+    Protects EVERY live session on `acct` across ALL projects (`zed`, `pnp`, untagged)
+    by reading `load_sessions_raw()` so another agy instance's active checkouts are NEVER touched.
+    """
+    entries = load_sessions_raw()
+    live_cids = sorted({str(e["convId"]) for e in entries if int(e.get("acct", -1)) == int(acct) and e.get("convId")})
+    allow_csv = " ".join(f"c_{c}" for c in live_cids)
+    return (
+        f"URGENT SHARED-VM DISK JANITOR (run FIRST on account u{acct} before continuing your task): "
+        "`/working_dir` (`/dev/vdb`, 20 GiB XFS / ~471k inodes) ran out of disk space or inodes because "
+        "completed/released old conversations (`c_<deadConvId>`) and legacy pre-`mbx` dirs (`.zed_shared_target*`) "
+        "were left behind. Execute this SAFE, ALLOWLIST-GUARDED cleanup right now:\n"
+        "1. Print BEFORE stats: `df -h / /working_dir && df -hi /working_dir && du -sh /working_dir/* /working_dir/.[!.]* 2>/dev/null | sort -hr | head -n 35`\n"
+        f"2. EXACT live-session allowlist across ALL projects on u{acct} (NEVER delete these dirs, nor `.mbx`, `.cargo`, `.tmp`, `.zed_shared_bin`):\n"
+        f"   `LIVE_ALLOW=\" {allow_csv} \"`\n"
+        "3. Safely reclaim space & inodes:\n"
+        "   a) Remove legacy pre-`mbx` shared target dirs: `rm -rf --one-file-system --preserve-root=all /working_dir/.zed_shared_target /working_dir/.zed_shared_target_* /working_dir/.shared_target* 2>/dev/null || true`\n"
+        "   b) Delete ONLY orphaned `/working_dir/c_*` directories whose basename is NOT in `$LIVE_ALLOW` AND has no active process cwd in `/proc/[0-9]*/cwd` (`rm -rf --one-file-system --preserve-root=all \"$d\"`). Also remove non-dot, non-`$LIVE_ALLOW` stale checkout dirs or old `.zip` files directly under `/working_dir` with no active `/proc` cwd and no files modified in the last 30 min (`-mmin -30`).\n"
+        "   c) Inside `/working_dir/c_*`, delete ONLY stale `build/cargo/doc`, `target/doc`, and `build/cov` dirs with no files modified in the last 10 min (rustdoc HTML trees consume ~50,000 inodes each!). Also prune `/working_dir/.tmp/*` (>30m) and `/tmp/rustc*`, `/tmp/zed_aot_*`, `/tmp/*.profraw` (>20m).\n"
+        "   d) Run `MBX_CACHE_DIR=/working_dir/.mbx/cache MBX_GC_MAX_TOTAL_SIZE=2GiB MBX_GC_MIN_FREE_SIZE=8GiB /working_dir/.mbx/bin/mbx gc || true` (NEVER delete `/working_dir/.mbx` itself!).\n"
+        "   e) If `/working_dir` still has `< 6 GiB` free or `< 150,000` free inodes, remove `build/cargo` / `target` inside idle (no file modified in last 20 min, no active proc) `$LIVE_ALLOW` checkouts (`mbx` restores them in seconds via hardlinks).\n"
+        "4. Print AFTER stats: `df -h / /working_dir && df -hi /working_dir && du -sh /working_dir/* /working_dir/.[!.]* 2>/dev/null | sort -hr | head -n 25`\n"
+        "5. Immediately proceed with your assigned task: use `git clone --depth 50` if cloning fresh, `source scripts/sandbox_mbx_env.sh`, immediately `rm -rf build/cargo/doc` after `cargo doc`, immediately `rm -rf build/cov` after coverage, and AFTER verifying & writing the `.zip` deliverable outside the repo dir, run `zed_cleanup_repo_after_zip` (deleting your cloned repo so only the `.zip` remains!). Do NOT stop to ask for confirmation."
+    )
+
+
 DEFAULT_CONTINUE_PROMPT = os.environ.get(
     "GEMINI_CONTINUE_PROMPT",
     "Continue right from your persisted workspace without resetting prior work. "
-    "MR. BOXINGTON (`mbx`) MULTI-PROJECT SHARED-VM BUILD PROTOCOL (CRITICAL — all sibling sessions across one or more projects on this account share ONE ~7.8 GiB / 0-swap / ~20 GiB VM): "
-    "(1) For Rust/C/C++ builds, source `scripts/sandbox_mbx_env.sh` if present in your repo (or `/working_dir/.mbx/sandbox_mbx_env.sh`) so ALL projects on this VM share the ONE machine-wide `mbx` v2.2.0 scheduler (`MBX_CACHE_DIR=/working_dir/.mbx/cache`, `MBX_SCHEDULER=true`, `MBX_SCHEDULER_CPUS=2`, `MBX_SCHEDULER_MEMORY=3.5GiB`, `MBX_SCHEDULER_PRESSURE=true`, `MBX_SCHEDULER_TESTS=true`, `MBX_GC_MAX_TOTAL_SIZE=4GiB`, `MBX_GC_MIN_FREE_SIZE=4GiB`, `MBX_GC_INTERVAL=1m`, `MBX_RESTORE_HARDLINK=true`, `MBX_STORE_HARDLINK=true`, `MBX_SHARE_WORKSPACE_ROOT=true`) while isolating per-project shims/views (NEVER delete `/working_dir/.mbx` or sibling projects' checkouts); "
+    "MR. BOXINGTON (`mbx`) MULTI-PROJECT SHARED-VM BUILD & DISK PROTOCOL (CRITICAL — all sibling sessions across one or more projects on this account share ONE ~7.8 GiB / 0-swap / ~20 GiB XFS ~471k-inode VM): "
+    "(1) For Rust/C/C++ builds, source `scripts/sandbox_mbx_env.sh` if present in your repo (or `/working_dir/.mbx/sandbox_mbx_env.sh`) so ALL projects on this VM share the ONE machine-wide `mbx` v2.2.0 scheduler (`MBX_CACHE_DIR=/working_dir/.mbx/cache`, `MBX_SCHEDULER=true`, `MBX_SCHEDULER_CPUS=2`, `MBX_SCHEDULER_MEMORY=3.5GiB`, `MBX_SCHEDULER_PRESSURE=true`, `MBX_SCHEDULER_TESTS=true`, `MBX_GC_MAX_TOTAL_SIZE=2GiB`, `MBX_GC_MIN_FREE_SIZE=7GiB`, `MBX_GC_INTERVAL=30s`, `MBX_RESTORE_HARDLINK=true`, `MBX_STORE_HARDLINK=true`, `MBX_SHARE_WORKSPACE_ROOT=true`) while isolating per-project shims/views (NEVER delete `/working_dir/.mbx` or sibling active checkouts). If cloning fresh, always use `git clone --depth 50`. Immediately delete `build/cargo/doc` right after `cargo doc` passes (~50k inodes!) and `build/cov` right after `cargo llvm-cov` passes (~5 GiB!). "
     "(2) Finish all remaining implementation, formatting, lint, test, coverage, and benchmark verification gates. "
-    "AFTER all verification passes, run `git fetch origin && git rebase origin/main` (recording exact BASE_COMMIT); "
+    "AFTER all verification passes, run `git fetch --depth 50 origin main && git rebase origin/main` (recording exact BASE_COMMIT); "
     "if there are any merge conflicts or colliding upstream edits, resolve them and re-run all verification gates until clean on latest origin/main. "
-    "Verify forward & reverse `git apply --check changes.patch` on a clean detached worktree, clean up ONLY your own checkout's `build/`/`target/` dirs, "
-    "and output the downloadable .zip archive (`BASE_COMMIT.txt`, `changes.patch`, `REPORT.md`, `verification_logs.txt`, "
-    "and any required coverage/benchmark summaries). Do NOT stop to ask for confirmation.",
+    "Verify forward & reverse `git apply --check changes.patch` on a clean detached worktree, write the downloadable `.zip` archive (`BASE_COMMIT.txt`, `changes.patch`, `REPORT.md`, `verification_logs.txt`, "
+    "and any required coverage/benchmark summaries) outside the repo directory, and IMMEDIATELY clean up your own checkout (`zed_cleanup_repo_after_zip` or `mbx clean && rm -rf <your_repo_dir>`) so finished sessions leave ~0 MiB and ~0 inodes on `/working_dir`. Do NOT stop to ask for confirmation.",
 )
 
 
@@ -2438,6 +2479,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
     zombie_restarts: dict[str, int] = {}
     last_progress: dict[str, tuple[str | None, int]] = {}
     downloaded_keys: set[tuple[str, str]] = set()
+    janitor_last_ts: dict[int, float] = {}
     print(
         f"WATCH_START project={project or '*'} daemon={daemon_mode} dispatch_dir={dispatch_dir} dl_dir={auto_download_dir}",
         file=sys.stderr,
@@ -2539,15 +2581,52 @@ def cmd_watch(args: argparse.Namespace) -> None:
         auto_resumed_log = []
         if resumes and args.auto_resume:
             resumes.sort(key=lambda r: (-int(r.get("ageSecs") or 0), r["acct"], r["name"]))
-            picked_rs = resumes[:48]
-            pending_same_acct_resumes = max(0, len(resumes) - len(picked_rs))
-            resumed = backend_prompt_batch(
-                [(r, DEFAULT_CONTINUE_PROMPT) for r in picked_rs],
-                stagger_s=1.0,
-                return_home=True,
-                model=args.model,
-                effort=args.effort,
-                project=project,
+            now_ts = time.time()
+            jobs_rs: list[tuple[dict, str]] = []
+            janitor_accts_this_cycle: set[int] = set()
+            held_for_janitor = 0
+            for r in resumes:
+                if len(jobs_rs) >= 48:
+                    break
+                acct = int(r["acct"])
+                disk_hit = bool(
+                    DISK_FULL_RE.search(str(r.get("respTail") or ""))
+                    or DISK_FULL_RE.search(str(r.get("lastStep") or ""))
+                )
+                last_j = janitor_last_ts.get(acct, 0.0)
+                if disk_hit:
+                    if acct not in janitor_accts_this_cycle and (now_ts - last_j) >= 600.0:
+                        janitor_accts_this_cycle.add(acct)
+                        janitor_last_ts[acct] = now_ts
+                        jobs_rs.append((r, build_account_janitor_prompt(acct)))
+                        print(
+                            f"BACKEND_AUTO_JANITOR project={project or '*'} cycle={cycle} acct=u{acct} worker={r['name']}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    elif (now_ts - last_j) < 120.0:
+                        # Hold sibling ENOSPC workers briefly while the 1 janitor clears /dev/vdb
+                        held_for_janitor += 1
+                        continue
+                    else:
+                        jobs_rs.append((r, DEFAULT_CONTINUE_PROMPT))
+                else:
+                    if (now_ts - last_j) < 75.0 and acct in janitor_accts_this_cycle:
+                        held_for_janitor += 1
+                        continue
+                    jobs_rs.append((r, DEFAULT_CONTINUE_PROMPT))
+            pending_same_acct_resumes = max(0, len(resumes) - len(jobs_rs))
+            resumed = (
+                backend_prompt_batch(
+                    jobs_rs,
+                    stagger_s=1.0,
+                    return_home=True,
+                    model=args.model,
+                    effort=args.effort,
+                    project=project,
+                )
+                if jobs_rs
+                else []
             )
             auto_resumed_log = resumed
             for rs in resumed:

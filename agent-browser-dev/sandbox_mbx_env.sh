@@ -1,26 +1,22 @@
 #!/usr/bin/env bash
 # Multi-project shared-VM low-RAM & low-disk build environment powered by Mr. Boxington (`mbx` v2.2.0).
 #
-# Source this script from ANY checkout of ANY project on a shared Linux microVM (e.g. a Gemini
-# account VM where up to 15 workers across ONE OR MORE projects share ~7.8 GiB RAM, 0 B swap,
-# a small `/` rootfs, and ~15-20 GiB disk under `/working_dir`):
+# Source this script from any checkout on a shared Linux microVM:
+#   source scripts/sandbox_mbx_env.sh
 #
-#   export MBX_PROJECT="<projName>"   # optional; auto-derived from git root / dirname
-#   source sandbox_mbx_env.sh
-#
-# Multi-project safety guarantees on the same physical machine / account VM:
+# What it gives sibling checkouts sharing `ZED_SHARED_ROOT` (default `/working_dir`):
 #   1. Relocates `CARGO_HOME` (`/working_dir/.cargo`) & `TMPDIR` (`/working_dir/.tmp`) off the
-#      small container rootfs `/` onto `/working_dir` (shared crate registry, zero per-worker
-#      duplication, prevents `/` `ENOSPC` during `cargo` downloads and `rustc`/`lld` temp spills).
-#   2. ONE shared VM-wide `mbx` root (`/working_dir/.mbx`) & content-addressed hardlink cache
-#      (`MBX_CACHE_DIR=/working_dir/.mbx/cache`):
-#        - Shared third-party crates compile ONCE per VM across ALL projects (0-byte hardlinks).
-#        - Sibling checkouts of the SAME project share workspace crates via `MBX_SHARE_WORKSPACE_ROOT=true`
-#          while `MBX_TARGET_VIEWS=true` + `MBX_TARGET_LANES=true` keep checkouts isolated.
-#   3. Debuginfo stripping (`DEBUG=0`, `STRIP=debuginfo`) shrinks Rust integration test binaries
-#      ~10x (from ~430 MiB to ~35-50 MiB), preventing 15 workers from exhausting `/working_dir`.
-#   4. ONE machine-wide CPU + RAM + PSI scheduler (`3.5GiB`, `2` CPUs) + aggressive automatic disk
-#      GC (`3GiB` max cache, `5GiB` min free floor, `30s` interval) + `mbx_disk_guard` helper.
+#      small container rootfs `/` onto `/working_dir` so crate downloads and `rustc`/`lld` temp
+#      spills never trigger `/` `ENOSPC` and sibling workers share one crate registry cache.
+#   2. Content-addressed hardlink cache (`MBX_CACHE_DIR`) + `MBX_SHARE_WORKSPACE_ROOT=true` +
+#      `MBX_TARGET_VIEWS=true` + `MBX_TARGET_LANES=true`: external and unchanged workspace crates
+#      compile ONCE per VM and restore via 0-byte hard links with zero fingerprint thrashing.
+#   3. Debuginfo stripping (`DEBUG=0`, `STRIP=debuginfo`) shrinks integration test binaries ~10x
+#      (~430 MiB -> ~35-50 MiB), preventing 15 sibling workers from exhausting `/working_dir`.
+#   4. Machine-wide CPU + memory + Linux PSI scheduler (`3.5GiB`, `2` CPUs), aggressive automatic
+#      disk + inode GC (`2GiB` max cache, `7GiB` min free floor, `30s` interval, auto-pruning of
+#      legacy `.zed_shared_target*` and rustdoc HTML inode bombs), and `zed_disk_guard` /
+#      `zed_cleanup_checkout` helpers.
 
 _mbx_shared_root="${MBX_SHARED_ROOT:-${ZED_SHARED_ROOT:-/working_dir}}"
 _mbx_ver="v2.2.0"
@@ -35,14 +31,9 @@ case "$(uname -m)" in
     ;;
 esac
 
-# Derive a clean per-project slug without mutating the git working tree.
-_mbx_raw_proj="${MBX_PROJECT:-${PROJECT_NAME:-}}"
-if [ -z "${_mbx_raw_proj}" ]; then
-  _mbx_git_top="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-  _mbx_raw_proj="$(basename "${_mbx_git_top}")"
-fi
+_mbx_raw_proj="${MBX_PROJECT:-${PROJECT_NAME:-zed}}"
 _mbx_proj_slug="$(printf '%s' "${_mbx_raw_proj}" | tr -cs 'A-Za-z0-9._-' '_' | sed 's/^_//;s/_$//')"
-[ -n "${_mbx_proj_slug}" ] || _mbx_proj_slug="default"
+[ -n "${_mbx_proj_slug}" ] || _mbx_proj_slug="zed"
 
 _mbx_root="${_mbx_shared_root}/.mbx"
 _mbx_bin="${_mbx_root}/bin/mbx"
@@ -50,6 +41,7 @@ _mbx_shim_dir="${_mbx_root}/data/mbx/bin"
 
 mkdir -p "${_mbx_root}/bin" "${_mbx_root}/cache" "${_mbx_root}/data" \
   "${_mbx_root}/cfg" "${_mbx_root}/shims/${_mbx_proj_slug}" \
+  "${_mbx_root}/zed-aot-rt" "${_mbx_shared_root}/.zed_shared_bin" \
   "${_mbx_shared_root}/.cargo" "${_mbx_shared_root}/.tmp" 2>/dev/null || true
 
 # Relocate CARGO_HOME & TMPDIR onto the larger shared volume when available so `/` never hits ENOSPC.
@@ -57,14 +49,12 @@ if [ -d "${_mbx_shared_root}" ] && [ -w "${_mbx_shared_root}" ]; then
   _mbx_root_avail_kb="$(df -Pk / 2>/dev/null | awk 'NR==2{print $4+0}')"
   _mbx_work_avail_kb="$(df -Pk "${_mbx_shared_root}" 2>/dev/null | awk 'NR==2{print $4+0}')"
   if [ "${_mbx_work_avail_kb:-0}" -ge "${_mbx_root_avail_kb:-0}" ] || [ "${_mbx_root_avail_kb:-0}" -lt 6291456 ]; then
-    # Preserve pre-installed ~/.cargo/bin tools (cargo/rustc) in PATH before moving CARGO_HOME.
     if [ -d "${HOME}/.cargo/bin" ]; then
       case ":${PATH}:" in
         *":${HOME}/.cargo/bin:"*) ;;
         *) export PATH="${HOME}/.cargo/bin:${PATH}" ;;
       esac
     fi
-    # One-time locked seed of registry/git cache from ~/.cargo into shared volume, then clean duplicate cache on `/`.
     if [ -d "${HOME}/.cargo/registry" ] && [ ! -d "${_mbx_shared_root}/.cargo/registry" ] && command -v flock >/dev/null 2>&1; then
       flock "${_mbx_root}/cargo_home.lock" bash -c '
         src="$1"; dst="$2"
@@ -81,7 +71,7 @@ if [ -d "${_mbx_shared_root}" ] && [ -w "${_mbx_shared_root}" ]; then
   fi
 fi
 
-# Canonical low-RAM & low-disk Cargo profile flags (uniform across checkouts so mbx cache keys match).
+# Canonical low-RAM & low-disk flags kept identical across sibling checkouts so mbx cache keys match.
 export CARGO_INCREMENTAL=0
 export CARGO_PROFILE_DEV_DEBUG=0
 export CARGO_PROFILE_TEST_DEBUG=0
@@ -93,21 +83,14 @@ export CARGO_PROFILE_BENCH_TEST_STRIP=debuginfo
 export CARGO_PROFILE_DEV_CODEGEN_UNITS=64
 export CARGO_PROFILE_TEST_CODEGEN_UNITS=64
 export CARGO_PROFILE_BENCH_TEST_CODEGEN_UNITS=16
-
-# Append low-RAM lld flags only if lld is available and not already present in RUSTFLAGS.
 if command -v ld.lld >/dev/null 2>&1 || command -v lld >/dev/null 2>&1; then
   case " ${RUSTFLAGS:-} " in
     *"-fuse-ld=lld"*) ;;
     *) export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--threads=1" ;;
   esac
 fi
-
-# Preserve Zed-specific AOT runtime cache knobs when building Zed (harmlessly omitted for other projects).
-if [ "${_mbx_proj_slug}" = "zed" ] || [ -f "${PWD}/crates/zedc/Cargo.toml" ] || [ -n "${ZED_AOT_RT_LOW_MEM:-}" ]; then
-  mkdir -p "${_mbx_root}/zed-aot-rt" "${_mbx_shared_root}/.zed_shared_bin" 2>/dev/null || true
-  export ZED_AOT_RT_LOW_MEM=1
-  export ZED_AOT_RT_CACHE_DIR="${_mbx_root}/zed-aot-rt"
-fi
+export ZED_AOT_RT_LOW_MEM=1
+export ZED_AOT_RT_CACHE_DIR="${_mbx_root}/zed-aot-rt"
 
 if [ ! -x "${_mbx_bin}" ] || [ ! -x "${_mbx_shim_dir}/cargo" ]; then
   if command -v flock >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
@@ -137,28 +120,58 @@ if [ ! -x "${_mbx_bin}" ] || [ ! -x "${_mbx_shim_dir}/cargo" ]; then
   fi
 fi
 
-# Safe disk guard: prunes old temp spills and triggers mbx GC if free space falls below 5 GiB.
 mbx_disk_guard() {
-  find "${_mbx_shared_root}/.tmp" -mindepth 1 -mmin +45 -delete 2>/dev/null || true
-  find /tmp -maxdepth 1 -user "$(id -u)" \( -name 'rustc*' -o -name 'zed_aot_*' -o -name '*.profraw' \) -mmin +30 -exec rm -rf -- {} + 2>/dev/null || true
-  local avail_kb
+  # Remove legacy pre-mbx shared target directories when mbx is active.
+  if [ -x "${_mbx_bin}" ]; then
+    rm -rf --one-file-system --preserve-root=all \
+      "${_mbx_shared_root}/.zed_shared_target" \
+      "${_mbx_shared_root}/.zed_shared_target_"* \
+      "${_mbx_shared_root}/.shared_target_"* 2>/dev/null || true
+  fi
+  # Reclaim stale temp spills and local rustdoc HTML / llvm-cov inode & disk hogs.
+  find "${_mbx_shared_root}/.tmp" -mindepth 1 -mmin +30 -delete 2>/dev/null || true
+  find /tmp -maxdepth 1 -user "$(id -u)" \( -name 'rustc*' -o -name 'zed_aot_*' -o -name '*.profraw' \) -mmin +20 -exec rm -rf -- {} + 2>/dev/null || true
+  if [ -d "${PWD}/build/cargo/doc" ] && [ -z "$(find "${PWD}/build/cargo/doc" -mmin -10 -print -quit 2>/dev/null)" ]; then
+    rm -rf --one-file-system --preserve-root=all "${PWD}/build/cargo/doc" 2>/dev/null || true
+  fi
+  if [ -d "${PWD}/build/cov" ] && [ -z "$(find "${PWD}/build/cov" -mmin -20 -print -quit 2>/dev/null)" ]; then
+    rm -rf --one-file-system --preserve-root=all "${PWD}/build/cov" 2>/dev/null || true
+  fi
+  local avail_kb avail_inodes
   avail_kb="$(df -Pk "${_mbx_shared_root}" 2>/dev/null | awk 'NR==2{print $4+0}')"
-  if [ "${avail_kb:-0}" -lt 5242880 ] && [ -x "${_mbx_bin}" ]; then
-    MBX_CACHE_DIR="${_mbx_root}/cache" "${_mbx_bin}" gc >/dev/null 2>&1 || true
+  avail_inodes="$(df -Pi "${_mbx_shared_root}" 2>/dev/null | awk 'NR==2{print $4+0}')"
+  if { [ "${avail_kb:-0}" -lt 7340032 ] || [ "${avail_inodes:-0}" -lt 120000 ]; } && [ -x "${_mbx_bin}" ]; then
+    MBX_CACHE_DIR="${_mbx_root}/cache" \
+    MBX_GC_MAX_TOTAL_SIZE="${MBX_MAX_SIZE:-${ZED_MBX_MAX_SIZE:-2GiB}}" \
+    MBX_GC_MIN_FREE_SIZE="${MBX_MIN_FREE:-${ZED_MBX_MIN_FREE:-7GiB}}" \
+    "${_mbx_bin}" gc >/dev/null 2>&1 || true
   fi
 }
 zed_disk_guard() { mbx_disk_guard "$@"; }
 
-# Call at the end of a checkout's work (after zipping deliverable) to free local build trees & managed target without touching .mbx store.
 mbx_cleanup_checkout() {
   if [ -x "${_mbx_bin}" ]; then
     MBX_CACHE_DIR="${_mbx_root}/cache" "${_mbx_bin}" clean >/dev/null 2>&1 || true
   fi
-  rm -rf --one-file-system --preserve-root=all "${PWD}/build/cov" "${PWD}/build/cargo" "${PWD}/target" 2>/dev/null || true
+  rm -rf --one-file-system --preserve-root=all \
+    "${PWD}/build/cov" "${PWD}/build/cargo" "${PWD}/target" 2>/dev/null || true
   find "${PWD}" -maxdepth 3 -name '*.profraw' -delete 2>/dev/null || true
   mbx_disk_guard
 }
 zed_cleanup_checkout() { mbx_cleanup_checkout "$@"; }
+
+# Call right AFTER writing & verifying the deliverable .zip outside $PWD to leave ~0 MiB / ~0 inodes.
+zed_cleanup_repo_after_zip() {
+  local repo_dir="${1:-${PWD}}"
+  if [ -d "${repo_dir}/.git" ]; then
+    (cd "${repo_dir}" && mbx_cleanup_checkout) || true
+    if [ "${PWD}" = "${repo_dir}" ]; then
+      cd "$(dirname "${repo_dir}")" || true
+    fi
+    rm -rf --one-file-system --preserve-root=all "${repo_dir}" 2>/dev/null || true
+  fi
+  mbx_disk_guard
+}
 
 if [ -x "${_mbx_bin}" ] && [ -x "${_mbx_shim_dir}/cargo" ]; then
   export MBX_CACHE_DIR="${_mbx_root}/cache"
@@ -178,8 +191,8 @@ if [ -x "${_mbx_bin}" ] && [ -x "${_mbx_shim_dir}/cargo" ]; then
   export MBX_SCHEDULER_PRESSURE=true
   export MBX_SCHEDULER_TESTS=true
   export MBX_GC_AUTO=true
-  export MBX_GC_MAX_TOTAL_SIZE="${MBX_MAX_SIZE:-${ZED_MBX_MAX_SIZE:-3GiB}}"
-  export MBX_GC_MIN_FREE_SIZE="${MBX_MIN_FREE:-${ZED_MBX_MIN_FREE:-5GiB}}"
+  export MBX_GC_MAX_TOTAL_SIZE="${MBX_MAX_SIZE:-${ZED_MBX_MAX_SIZE:-2GiB}}"
+  export MBX_GC_MIN_FREE_SIZE="${MBX_MIN_FREE:-${ZED_MBX_MIN_FREE:-7GiB}}"
   export MBX_GC_INTERVAL=30s
   export MBX_TARGET_SEED=true
   export MBX_TARGET_VIEWS=true
@@ -188,8 +201,6 @@ if [ -x "${_mbx_bin}" ] && [ -x "${_mbx_shim_dir}/cargo" ]; then
   export MBX_TARGET_PRUNE_OUTDATED_DEPENDENCIES=true
   export MBX_DISPLAY=plain
   export CARGO_BUILD_JOBS="${MBX_CPUS:-${ZED_MBX_CPUS:-2}}"
-  # Let mbx manage per-workspace target views under MBX_CACHE_DIR/targets so
-  # multiple projects and sibling checkouts stay isolated without thrashing or duplicating targets.
   unset CARGO_TARGET_DIR
   case ":${PATH}:" in
     *":${_mbx_shim_dir}:"*) ;;
@@ -203,9 +214,8 @@ if [ -x "${_mbx_bin}" ] && [ -x "${_mbx_shim_dir}/cargo" ]; then
   zed_cargo() { mbx_cargo "$@"; }
   zed_reserve_run() { mbx_reserve_run "$@"; }
   mbx_disk_guard
-  echo "sandbox mbx env [project=${_mbx_proj_slug}]: mbx active ($("${_mbx_bin}" --version), cache=${MBX_CACHE_DIR}, cargo_home=${CARGO_HOME:-default}, tmp=${TMPDIR:-/tmp}, mem=${MBX_SCHEDULER_MEMORY}, cpus=${MBX_SCHEDULER_CPUS}, gc=${MBX_GC_MAX_TOTAL_SIZE})"
+  echo "zed sandbox build env: mbx active ($("${_mbx_bin}" --version), cache=${MBX_CACHE_DIR}, cargo_home=${CARGO_HOME:-default}, tmp=${TMPDIR:-/tmp}, mem=${MBX_SCHEDULER_MEMORY}, cpus=${MBX_SCHEDULER_CPUS}, gc=${MBX_GC_MAX_TOTAL_SIZE})"
 else
-  # Fail-safe multi-project fallback: per-project CARGO_TARGET_DIR + ONE machine-wide RAM flock.
   export CARGO_BUILD_JOBS=1
   export CARGO_TARGET_DIR="${_mbx_shared_root}/.shared_target_${_mbx_proj_slug}"
   mbx_cargo() { flock "${_mbx_root}/build.lock" cargo "$@"; }
@@ -215,5 +225,5 @@ else
   }
   zed_cargo() { mbx_cargo "$@"; }
   zed_reserve_run() { mbx_reserve_run "$@"; }
-  echo "sandbox mbx env [project=${_mbx_proj_slug}]: mbx unavailable, fallback flock + CARGO_TARGET_DIR=${CARGO_TARGET_DIR}"
+  echo "zed sandbox build env: mbx unavailable, fallback flock + CARGO_TARGET_DIR=${CARGO_TARGET_DIR}"
 fi
