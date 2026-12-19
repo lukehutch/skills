@@ -2405,7 +2405,8 @@ def drain_dispatch_queue(
             out["ok"] = False
             out["err"] = str(exc)
         (done_dir / f"{jf.stem}.result.json").write_text(json.dumps(out, indent=2) + "\n")
-        jf.replace(done_dir / jf.name)
+        if jf.exists():
+            jf.replace(done_dir / jf.name)
         print(
             f"DISPATCH_QUEUE_DONE file={jf.name} project={job_proj} ok={out.get('ok')} "
             f"acked={len(out.get('acked') or [])} claimed={len(out.get('claimed') or [])} "
