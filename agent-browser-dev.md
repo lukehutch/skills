@@ -141,6 +141,9 @@ See [`colab-offload.md`](colab-offload.md) for full VM shapes, detached job patt
 
 ```bash
 # Log into Colab once per Ultra account (isolated gcloud + ADC + sessions dir):
+# NOTE: Ignore gcloud's harmless `WARNING: Cannot find a quota project to add to ADC` message
+# and do NOT run `gcloud auth application-default set-quota-project` — Colab uses the consumer
+# `colaboratory` OAuth scope directly and does not use a GCP quota project.
 python3 "$FLEET_DIR/fleet_resources.py" login colab gemini7
 
 # Check compute unit balances & active VMs across ALL Ultra Colab accounts:

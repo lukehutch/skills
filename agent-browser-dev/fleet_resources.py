@@ -664,7 +664,11 @@ def run_survey(
                 {
                     "service": "colab",
                     "profile": prof,
-                    "reason": f"Colab ADC login missing for {prof}{em_tag} (worth ~{DEFAULT_MAX_HM_PER_COLAB_ACCT}x 8-core/50GB high-mem VMs)",
+                    "reason": (
+                        f"Colab ADC login missing for {prof}{em_tag} "
+                        f"(worth ~{DEFAULT_MAX_HM_PER_COLAB_ACCT}x 8-core/50GB high-mem VMs; "
+                        f"ignore gcloud's harmless 'Cannot find a quota project to add to ADC' warning — do NOT run set-quota-project)"
+                    ),
                     "command": f"{script_ref} login colab {prof}",
                 }
             )
@@ -858,6 +862,10 @@ def cmd_login(args: argparse.Namespace) -> int:
             cmd.append("--no-launch-browser")
         print(f"# Isolated Colab ADC OAuth login for Ultra profile '{prof}' ({pdir}):")
         print(
+            "# NOTE: Ignore gcloud's harmless 'WARNING: Cannot find a quota project to add to ADC' — "
+            "do NOT run `gcloud auth application-default set-quota-project` (Colab does not use a GCP quota project)."
+        )
+        print(
             f"mkdir -p {shlex.quote(str(gdir))} && "
             f"CLOUDSDK_CONFIG={shlex.quote(str(gdir))} {shlex.join(cmd)} && "
             f"ln -sf gcloud/application_default_credentials.json {shlex.quote(str(adc_link))}"
@@ -874,7 +882,10 @@ def cmd_login(args: argparse.Namespace) -> int:
             em = args.email or _resolve_adc_email(pdir)
             write_email_hint(pdir, em)
             info = probe_colab_profile(pdir, live=True)
-            print(f"Verified Colab profile '{prof}': email={info['email']} balance={info['balanceUnits']} CU")
+            print(
+                f"Verified Colab profile '{prof}': email={info['email']} balance={info['balanceUnits']} CU "
+                "(any gcloud quota-project warning above is harmless and can be ignored)"
+            )
         return rc
 
     print(f"Unknown service: {svc}", file=sys.stderr)

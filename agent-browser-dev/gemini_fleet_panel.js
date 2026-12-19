@@ -2475,7 +2475,10 @@
                       },
                     })
                   ),
-                  el('pre', { className: 'zf-pre', style: { maxHeight: '72px' }, text: String(g.command || '') })
+                  el('pre', { className: 'zf-pre', style: { maxHeight: '72px' }, text: String(g.command || '') }),
+                  ...(g.service === 'colab'
+                    ? [el('div', { style: { fontSize: '10.5px', color: '#94a3b8', marginTop: '4px' }, text: 'Note: Ignore gcloud\'s harmless "Cannot find a quota project to add to ADC" warning — do not run set-quota-project (Colab uses the consumer colaboratory scope directly).' })]
+                    : [])
                 )
               ))
         )
