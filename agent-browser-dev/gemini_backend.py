@@ -390,7 +390,7 @@ GQL_HELPER_JS = r"""
           reqId: outReqId,
           requestedModeCategory: cfg.modeCategory,
           requestedThinkingLevel: cfg.thinkingLevel,
-          errSnippet: hasErrors ? buf.slice(0, 600) : null,
+          errSnippet: (hasErrors || !(gotRunning || gotStreaming || gotRouted)) ? buf.slice(0, 600) : null,
         };
       } catch (e) {
         clearTimeout(hardTimer);
@@ -2480,6 +2480,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
     last_progress: dict[str, tuple[str | None, int]] = {}
     downloaded_keys: set[tuple[str, str]] = set()
     janitor_last_ts: dict[int, float] = {}
+    acct_backoff_until: dict[int, float] = {}
     print(
         f"WATCH_START project={project or '*'} daemon={daemon_mode} dispatch_dir={dispatch_dir} dl_dir={auto_download_dir}",
         file=sys.stderr,
@@ -2550,8 +2551,62 @@ def cmd_watch(args: argparse.Namespace) -> None:
             time.sleep(min(args.interval, max(1.0, deadline - time.time()) if not daemon_mode else args.interval))
             continue
 
-        # 1. Immediately clear ALL pending approvals (strictly within this watcher's project!)
-        approvals = [r for r in enriched if r["kind"] == "DONE_APPROVAL"]
+        # 0. Pre-detect accounts needing an ENOSPC disk janitor BEFORE approvals/resumes so the janitor
+        # gets first priority on the account's short-window burst quota (avoiding bardErrorCode 1095).
+        now_ts = time.time()
+        disk_hit_by_acct: dict[int, list[dict]] = {}
+        for r in enriched:
+            if r["kind"] in ("DONE_RESUME", "DONE_WAIT") and not (r.get("dlUrls") or []):
+                if DISK_FULL_RE.search(str(r.get("respTail") or "")) or DISK_FULL_RE.search(str(r.get("lastStep") or "")):
+                    disk_hit_by_acct.setdefault(int(r["acct"]), []).append(r)
+        janitor_needed_accts: set[int] = set()
+        janitor_jobs: list[tuple[dict, str]] = []
+        for acct, dworkers in sorted(disk_hit_by_acct.items()):
+            if now_ts < acct_backoff_until.get(acct, 0.0):
+                continue
+            if (now_ts - janitor_last_ts.get(acct, 0.0)) >= 600.0:
+                janitor_needed_accts.add(acct)
+                dworkers.sort(key=lambda r: (-int(r.get("ageSecs") or 0), r["name"]))
+                jw = dworkers[0]
+                janitor_jobs.append((jw, build_account_janitor_prompt(acct)))
+                print(
+                    f"BACKEND_AUTO_JANITOR project={project or '*'} cycle={cycle} acct=u{acct} worker={jw['name']}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        if janitor_jobs and args.auto_resume:
+            jres = backend_prompt_batch(
+                janitor_jobs,
+                stagger_s=1.5,
+                return_home=True,
+                model=args.model,
+                effort=args.effort,
+                project=project,
+            )
+            for jr in jres:
+                ja = int(jr.get("acct", -1))
+                if jr.get("ok"):
+                    janitor_last_ts[ja] = time.time()
+                    for r in enriched:
+                        if r["name"] == jr["name"]:
+                            r["kind"] = "LIVE"
+                            r["respId"] = (jr.get("send") or {}).get("reqId") or r.get("respId")
+                            r["lastStep"] = "Running allowlist disk janitor…"
+                elif "1095" in str((jr.get("send") or {}).get("errSnippet") or ""):
+                    acct_backoff_until[ja] = time.time() + 45.0
+            print(
+                f"BACKEND_AUTO_JANITOR_DONE project={project or '*'} cycle={cycle} count={len(jres)} results={json.dumps(jres)}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        # 1. Immediately clear ALL pending approvals (skipping accounts currently running a fresh janitor or in 1095 backoff)
+        approvals = [
+            r for r in enriched
+            if r["kind"] == "DONE_APPROVAL"
+            and int(r["acct"]) not in janitor_needed_accts
+            and time.time() >= acct_backoff_until.get(int(r["acct"]), 0.0)
+        ]
         auto_approved_log = []
         if approvals and (args.auto_approve or args.auto_resume):
             picked_ap = approvals[:48]
@@ -2583,43 +2638,26 @@ def cmd_watch(args: argparse.Namespace) -> None:
             resumes.sort(key=lambda r: (-int(r.get("ageSecs") or 0), r["acct"], r["name"]))
             now_ts = time.time()
             jobs_rs: list[tuple[dict, str]] = []
-            janitor_accts_this_cycle: set[int] = set()
-            held_for_janitor = 0
+            per_acct_sent: dict[int, int] = {}
             for r in resumes:
                 if len(jobs_rs) >= 48:
                     break
                 acct = int(r["acct"])
-                disk_hit = bool(
-                    DISK_FULL_RE.search(str(r.get("respTail") or ""))
-                    or DISK_FULL_RE.search(str(r.get("lastStep") or ""))
-                )
-                last_j = janitor_last_ts.get(acct, 0.0)
-                if disk_hit:
-                    if acct not in janitor_accts_this_cycle and (now_ts - last_j) >= 600.0:
-                        janitor_accts_this_cycle.add(acct)
-                        janitor_last_ts[acct] = now_ts
-                        jobs_rs.append((r, build_account_janitor_prompt(acct)))
-                        print(
-                            f"BACKEND_AUTO_JANITOR project={project or '*'} cycle={cycle} acct=u{acct} worker={r['name']}",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                    elif (now_ts - last_j) < 120.0:
-                        # Hold sibling ENOSPC workers briefly while the 1 janitor clears /dev/vdb
-                        held_for_janitor += 1
-                        continue
-                    else:
-                        jobs_rs.append((r, DEFAULT_CONTINUE_PROMPT))
-                else:
-                    if (now_ts - last_j) < 75.0 and acct in janitor_accts_this_cycle:
-                        held_for_janitor += 1
-                        continue
-                    jobs_rs.append((r, DEFAULT_CONTINUE_PROMPT))
+                if now_ts < acct_backoff_until.get(acct, 0.0):
+                    continue
+                if acct in janitor_needed_accts or (now_ts - janitor_last_ts.get(acct, 0.0)) < 120.0:
+                    # Wait for the account's janitor to finish clearing /dev/vdb before resuming siblings
+                    continue
+                if per_acct_sent.get(acct, 0) >= 3:
+                    # Cap to <=3 turn starts per account per cycle to avoid bardErrorCode 1095 burst limit
+                    continue
+                per_acct_sent[acct] = per_acct_sent.get(acct, 0) + 1
+                jobs_rs.append((r, DEFAULT_CONTINUE_PROMPT))
             pending_same_acct_resumes = max(0, len(resumes) - len(jobs_rs))
             resumed = (
                 backend_prompt_batch(
                     jobs_rs,
-                    stagger_s=1.0,
+                    stagger_s=1.2,
                     return_home=True,
                     model=args.model,
                     effort=args.effort,
@@ -2628,6 +2666,9 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 if jobs_rs
                 else []
             )
+            for rs in resumed:
+                if not rs.get("ok") and "1095" in str((rs.get("send") or {}).get("errSnippet") or ""):
+                    acct_backoff_until[int(rs.get("acct", -1))] = time.time() + 45.0
             auto_resumed_log = resumed
             for rs in resumed:
                 if rs.get("ok"):
