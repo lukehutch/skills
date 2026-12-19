@@ -2150,15 +2150,29 @@ def backend_approve_batch(
     for (const v of Object.values(o)) findCard(v);
   }}
   findCard(t0?.response);
+  const HANDOFF_RE = /hand\s+off\s+tasks\s+to\s+gemini/i;
   const DENY_RE = /connect these google apps|google workspace|google drive|gmail|google calendar|google keep|google tasks|youtube/i;
   const cardTxt = card ? `${{card.headerText || ''}} ${{card.bodyText || ''}}` : '';
-  if (card && DENY_RE.test(cardTxt)) {{
-    return JSON.stringify({{ ok: false, refused: 'google_connector_dialog', cardHeader: card.headerText || '', cardBody: (card.bodyText || '').slice(0, 160) }});
-  }}
   let actionQuery = 'Allow';
-  const primaryList = [...(card?.groupedPrimaryActions || []), ...(card?.primaryButtons || [])];
-  const allowBtn = primaryList.find(a => /allow|confirm|proceed|approve|run/i.test(String(a?.labelText || ''))) || primaryList[0];
-  if (allowBtn?.action?.userQuery) actionQuery = String(allowBtn.action.userQuery);
+  if (card && HANDOFF_RE.test(cardTxt)) {{
+    const allBtns = [
+      ...(card?.groupedSecondaryActions || []),
+      ...(card?.secondaryButtons || []),
+      ...(card?.groupedPrimaryActions || []),
+      ...(card?.primaryButtons || []),
+    ];
+    const noBtn = allBtns.find(a => /no\s+thank\s*you|no\s+thanks|not\s+now|dismiss/i.test(String(a?.labelText || '')));
+    if (!noBtn?.action?.userQuery) {{
+      return JSON.stringify({{ ok: false, refused: 'handoff_personal_assistant_dialog', cardHeader: card.headerText || '', cardBody: (card.bodyText || '').slice(0, 160) }});
+    }}
+    actionQuery = String(noBtn.action.userQuery);
+  }} else if (card && DENY_RE.test(cardTxt)) {{
+    return JSON.stringify({{ ok: false, refused: 'google_connector_dialog', cardHeader: card.headerText || '', cardBody: (card.bodyText || '').slice(0, 160) }});
+  }} else {{
+    const primaryList = [...(card?.groupedPrimaryActions || []), ...(card?.primaryButtons || [])];
+    const allowBtn = primaryList.find(a => /allow|confirm|proceed|approve|run/i.test(String(a?.labelText || ''))) || primaryList[0];
+    if (allowBtn?.action?.userQuery) actionQuery = String(allowBtn.action.userQuery);
+  }}
   const send = await gqlSendTaskTurn({{
     acct,
     convId: cid,

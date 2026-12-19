@@ -119,7 +119,8 @@
     /(?:(?:reply|send|say)\s+(?:(?:with\s+)?a\s+(?:\w+\s+){0,2})?[\*"']*(?:to\s+)?(?:continue|resume)[\*"']*|(?:from|on)\s+(?:the|this|your)\s+persisted\s+workspace|send\s+a\s+(?:short|quick|brief)?\s*follow-?up|reply\s+with\s+a\s+(?:short|quick|brief)?\s*(?:prompt|message)|wake\s+the\s+sandbox|once\s+the\s+(?:sandbox|environment)\s+(?:is\s+back|resets)|rebooting\s+your\s+workspace|waking\s+your\s+environment|recreating\s+your\s+session\s+environment|sandbox\s+infrastructure\s+failure|spotting\s+system\s+storage\s+limits|valid\s+sandbox\s+alternatives|sandbox\s+vm\s+entered\s+a\s+stopped\s+state|resume\s+directly\s+from|pick\s+up\s+(?:right|immediately|directly)\s+from|fresh\s+sandbox\s+session|recreated\)\s+and\s+I\s+will|(?:package|deliver|surface|present|output)\s+(?:the\s+downloadable\s+)?`?[A-Za-z0-9._-]*\.zip`?\s*(?:\(|\.$|$|archive|containing)|into\s+the\s+downloadable\s+`?[A-Za-z0-9._-]*\.zip`?|`?[A-Za-z0-9._-]+\.zip`?\s+packaging|restarting\s+your\s+session\s+to\s+resume|final\s+`?\.zip`?\s+packaging|gemini\s+can['’]?t\s+respond\s+right\s+now|try\s+again\s+later\.?)/i;
   const ALLOW_BTN_RE = /^(?:confirm|allow|allow once|proceed|yes,?\s*proceed|approve|continue|run)$/i;
   const DENY_CTX_RE =
-    /connect these google apps|google workspace|google drive|gmail|calendar|keep|tasks|youtube/i;
+    /connect these google apps|google workspace|google drive|gmail|calendar|keep|tasks|youtube|hand\s+off\s+tasks\s+to\s+gemini/i;
+  const HANDOFF_CTX_RE = /hand\s+off\s+tasks\s+to\s+gemini/i;
 
   const PROJECT_HEADER_RE = /^\s*#\s*Project:\s*([A-Za-z0-9][A-Za-z0-9._-]{0,31})\b/i;
 
@@ -1145,8 +1146,11 @@
     for (const dlg of queryAllDeep(doc, 'mat-dialog-container, [role="dialog"], [role="alertdialog"]')) {
       const dt = (dlg.innerText || '').replace(/\s+/g, ' ');
       const btns = [...dlg.querySelectorAll('button, [role="button"]')];
-      if (/connect these google apps|google workspace|google drive/i.test(dt)) {
-        const b = btns.find((x) => isBtnVisible(x) && /don.?t connect|not now|no thanks|cancel/i.test(cleanBtnText(x)));
+      if (/hand\s+off\s+tasks\s+to\s+gemini/i.test(dt)) {
+        const b = btns.find((x) => isBtnVisible(x) && /no\s+thank\s*you|no\s+thanks|not\s+now|dismiss/i.test(cleanBtnText(x)));
+        if (b) b.click();
+      } else if (/connect these google apps|google workspace|google drive/i.test(dt)) {
+        const b = btns.find((x) => isBtnVisible(x) && /don.?t connect|not now|no\s+thank(?:s|\s+you)|cancel/i.test(cleanBtnText(x)));
         if (b) b.click();
       } else if (/time for a break|try a short break|get the most out of gemini/i.test(dt)) {
         const b = btns.find((x) => isBtnVisible(x) && /got it|dismiss|close|ok/i.test(cleanBtnText(x)));
@@ -1405,7 +1409,22 @@
             };
             findCard(t0?.response);
             const cardTxt = card ? `${card.headerText || ''} ${card.bodyText || ''}` : '';
-            if (card && DENY_CTX_RE.test(cardTxt)) {
+            if (card && HANDOFF_CTX_RE.test(cardTxt)) {
+              const allBtns = [
+                ...(card?.groupedSecondaryActions || []),
+                ...(card?.secondaryButtons || []),
+                ...(card?.groupedPrimaryActions || []),
+                ...(card?.primaryButtons || []),
+              ];
+              const noThanksBtn = allBtns.find((a) => /no\s+thank\s*you|no\s+thanks|not\s+now|dismiss/i.test(String(a?.labelText || '')));
+              if (noThanksBtn?.action?.userQuery) {
+                const res = await panelGqlSendTask({ acct, convId: act.convId, text: String(noThanksBtn.action.userQuery), isConfirmation: true });
+                state.lastAcctActionTs[acct] = Date.now();
+                addLog(res.ok ? 'ok' : 'warn', `Declined "Hand off tasks to Gemini" ("${noThanksBtn.action.userQuery}") on ${act.name} (u/${acct}).`);
+              } else {
+                addLog('warn', `Refused "Hand off tasks to Gemini" personal-assistant prompt on ${act.name} (u/${acct}); click "No thank you" if shown.`);
+              }
+            } else if (card && DENY_CTX_RE.test(cardTxt)) {
               addLog('warn', `Refused Google connector dialog on ${act.name} (u/${acct}).`);
             } else {
               const btns = [...(card?.groupedPrimaryActions || []), ...(card?.primaryButtons || [])];
