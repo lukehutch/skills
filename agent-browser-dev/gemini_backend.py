@@ -2150,7 +2150,7 @@ def backend_approve_batch(
     for (const v of Object.values(o)) findCard(v);
   }}
   findCard(t0?.response);
-  const HANDOFF_RE = /hand\s+off\s+tasks\s+to\s+gemini/i;
+  const HANDOFF_RE = /hand\\s+off\\s+tasks\\s+to\\s+gemini/i;
   const DENY_RE = /connect these google apps|google workspace|google drive|gmail|google calendar|google keep|google tasks|youtube/i;
   const cardTxt = card ? `${{card.headerText || ''}} ${{card.bodyText || ''}}` : '';
   let actionQuery = 'Allow';
@@ -2161,7 +2161,7 @@ def backend_approve_batch(
       ...(card?.groupedPrimaryActions || []),
       ...(card?.primaryButtons || []),
     ];
-    const noBtn = allBtns.find(a => /no\s+thank\s*you|no\s+thanks|not\s+now|dismiss/i.test(String(a?.labelText || '')));
+    const noBtn = allBtns.find(a => /no\\s+thank\\s*you|no\\s+thanks|not\\s+now|dismiss/i.test(String(a?.labelText || '')));
     if (!noBtn?.action?.userQuery) {{
       return JSON.stringify({{ ok: false, refused: 'handoff_personal_assistant_dialog', cardHeader: card.headerText || '', cardBody: (card.bodyText || '').slice(0, 160) }});
     }}
