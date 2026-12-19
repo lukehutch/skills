@@ -1270,7 +1270,7 @@ def cmd_colab(args: argparse.Namespace) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Unified Multi-Resource Fleet Orchestrator (Web UI, pi OAuth/API, agy, Colab)")
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub = ap.add_subparsers(dest="subcmd", required=True)
 
     p_sv = sub.add_parser("survey", help="Mandatory startup survey across Web UI, pi OAuth, pi API key, agy, and Colab")
     p_sv.add_argument("--skip-web", action="store_true", help="Skip live Chrome quota query (use cached sessions)")
@@ -1329,7 +1329,7 @@ def main() -> int:
     p_cb.add_argument("--resolve-emails", action="store_true")
 
     args = ap.parse_args()
-    if args.cmd == "survey":
+    if args.subcmd == "survey":
         rep = run_survey(
             live_web=not args.skip_web,
             live_agy_quota=not args.skip_agy_quota,
@@ -1345,9 +1345,9 @@ def main() -> int:
         else:
             print_survey_human(rep)
         return 0
-    if args.cmd == "login":
+    if args.subcmd == "login":
         return cmd_login(args)
-    if args.cmd == "run-pi":
+    if args.subcmd == "run-pi":
         res = run_pi_session(
             args.profile,
             args.mode,
@@ -1359,7 +1359,7 @@ def main() -> int:
         )
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
-    if args.cmd == "run-agy":
+    if args.subcmd == "run-agy":
         res = run_agy_session(
             args.profile,
             _read_prompt(args.prompt, args.prompt_file),
@@ -1370,9 +1370,9 @@ def main() -> int:
         )
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
-    if args.cmd == "dispatch":
+    if args.subcmd == "dispatch":
         return cmd_dispatch(args)
-    if args.cmd == "colab":
+    if args.subcmd == "colab":
         return cmd_colab(args)
     return 2
 
