@@ -63,7 +63,7 @@ MAX_WEB_WORKERS_PER_ULTRA = 15
 DEFAULT_MAX_HM_PER_COLAB_ACCT = 5
 
 QUOTA_ERR_RE = re.compile(
-    r"429|resource_exhausted|quota|rate.?limit|allowance|limit\s+reached|too\s+many\s+requests",
+    r"429|402|resource_exhausted|quota|rate.?limit|allowance|limit\s+reached|too\s+many\s+requests|prepayment\s+credits\s+are\s+depleted|oauth\s+refresh\s+failed",
     re.I,
 )
 PMU_FORBIDDEN_RE = re.compile(r"ZED_BENCH_REQUIRE_PMU\s*=\s*(?:1|true)", re.I)
@@ -154,7 +154,7 @@ def load_cooldowns() -> dict[str, dict[str, Any]]:
 
 def save_cooldowns(data: dict[str, dict[str, Any]]) -> None:
     FLEET_STATE_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = COOLDOWN_FILE.with_suffix(".tmp")
+    tmp = COOLDOWN_FILE.with_name(f"{COOLDOWN_FILE.name}.{os.getpid()}.{time.time_ns()}.tmp")
     tmp.write_text(json.dumps(data, indent=2, sort_keys=True))
     tmp.replace(COOLDOWN_FILE)
 
