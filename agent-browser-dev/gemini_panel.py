@@ -82,7 +82,8 @@ def ab_eval(session: str, js: str, timeout: int = 30) -> object:
         fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
         try:
             raw = subprocess.check_output(
-                ["agent-browser", "--session", session, "eval", js],
+                ["agent-browser", "--session", session, "eval", "--stdin"],
+                input=js,
                 text=True,
                 stderr=subprocess.STDOUT,
                 timeout=timeout,
