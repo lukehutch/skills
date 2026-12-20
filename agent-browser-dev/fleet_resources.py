@@ -1726,26 +1726,100 @@ def cmd_colab(args: argparse.Namespace) -> int:
                 "pid": None,
             },
         )
+        if not getattr(args, "keep", False):
+            # Never leave unused Colab VMs burning credits after a finished exec unless --keep was explicitly passed!
+            subprocess.run(
+                colab_base_cmd(pdir) + ["stop", "-s", args.session],
+                env=colab_env(pdir),
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            panel_py = SCRIPT_DIR / "gemini_panel.py"
+            if panel_py.is_file():
+                subprocess.run([sys.executable, str(panel_py), "sync-resources"], check=False, timeout=25)
         sys.stdout.write(r.stdout)
         sys.stderr.write(r.stderr)
         return r.returncode
 
-    if sub == "reap":
-        stopped: list[dict[str, Any]] = []
-        for p in profiles:
-            for sname in _colab_list_sessions(p):
-                if args.session and sname != args.session:
-                    continue
-                r = subprocess.run(
-                    colab_base_cmd(p) + ["stop", "-s", sname],
-                    env=colab_env(p),
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                )
-                stopped.append({"profile": p.name, "session": sname, "ok": r.returncode == 0})
-        print(json.dumps({"stopped": stopped}, indent=2))
-        return 0
+    if sub in ("reap", "reaper"):
+        idle_secs = int(getattr(args, "idle_secs", 0) or 0)
+        force_stop = bool(getattr(args, "force", False))
+        push_panel = bool(getattr(args, "push_panel", False))
+
+        def _reap_once() -> list[dict[str, Any]]:
+            from datetime import datetime
+            stopped_now: list[dict[str, Any]] = []
+            now_dt = datetime.now()
+            wstates = load_worker_states() if "load_worker_states" in globals() else {}
+            for p in profiles:
+                meta_by_name: dict[str, dict[str, Any]] = {}
+                sf = p / "sessions.json"
+                if sf.is_file():
+                    try:
+                        sdata = json.loads(sf.read_text())
+                        if isinstance(sdata, dict):
+                            for k, v in sdata.items():
+                                if isinstance(v, dict):
+                                    meta_by_name[str(v.get("name") or k)] = v
+                    except Exception:
+                        pass
+                for sname in _colab_list_sessions(p):
+                    if args.session and sname != args.session:
+                        continue
+                    smeta = meta_by_name.get(sname) or {}
+                    wid = f"colab:{p.name}:{sname}"
+                    wcur = wstates.get(wid) or {}
+                    wpid = wcur.get("pid")
+                    pid_alive = False
+                    if isinstance(wpid, int) and wpid > 1:
+                        try:
+                            os.kill(wpid, 0)
+                            pid_alive = True
+                        except OSError:
+                            pid_alive = False
+                    if not force_stop and (bool(smeta.get("running")) or (wcur.get("kind") == "WORKING" and pid_alive)):
+                        continue
+                    if idle_secs > 0 and not force_stop:
+                        last_ex = smeta.get("last_execution")
+                        last_str = last_ex[-1] if isinstance(last_ex, list) and last_ex else None
+                        age_s = None
+                        if last_str:
+                            try:
+                                age_s = (now_dt - datetime.strptime(last_str[:19], "%Y-%m-%d %H:%M:%S")).total_seconds()
+                            except Exception:
+                                age_s = None
+                        if age_s is None:
+                            try:
+                                age_s = time.time() - sf.stat().st_mtime
+                            except Exception:
+                                age_s = float(idle_secs)
+                        if age_s < idle_secs:
+                            continue
+                    r = subprocess.run(
+                        colab_base_cmd(p) + ["stop", "-s", sname],
+                        env=colab_env(p),
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    stopped_now.append({"profile": p.name, "session": sname, "ok": r.returncode == 0})
+            if stopped_now and push_panel:
+                panel_py = SCRIPT_DIR / "gemini_panel.py"
+                if panel_py.is_file():
+                    subprocess.run([sys.executable, str(panel_py), "sync-resources"], check=False, timeout=25)
+            return stopped_now
+
+        if sub == "reap":
+            stopped = _reap_once()
+            print(json.dumps({"stopped": stopped}, indent=2))
+            return 0
+        interval = max(15, int(getattr(args, "interval", 30) or 30))
+        while True:
+            stopped = _reap_once()
+            if stopped:
+                print(json.dumps({"ts": int(time.time()), "stopped": stopped}), flush=True)
+            time.sleep(interval)
 
     return 2
 
@@ -1798,7 +1872,7 @@ def main() -> int:
     p_dp.add_argument("--dry-run", action="store_true")
 
     p_cb = sub.add_parser("colab", help="Multi-account Colab high-mem offload farm (NON-PMU ONLY)")
-    p_cb.add_argument("colab_action", choices=["status", "provision", "exec", "reap"])
+    p_cb.add_argument("colab_action", choices=["status", "provision", "exec", "reap", "reaper"])
     p_cb.add_argument("--profile", help="Target a single Colab profile (e.g., gemini0)")
     p_cb.add_argument("--session", help="Target session name for exec/reap")
     p_cb.add_argument("--count", type=int, default=5, help="Total high-mem VMs to provision across accounts")
@@ -1808,6 +1882,11 @@ def main() -> int:
     p_cb.add_argument("--cmd", help="Bash command string for colab exec")
     p_cb.add_argument("--script", help="Bash script file for colab exec")
     p_cb.add_argument("--timeout", type=int, default=110)
+    p_cb.add_argument("--keep", action="store_true", help="Keep Colab VM alive after `colab exec` (default auto-reaps immediately to stop CU burn).")
+    p_cb.add_argument("--idle-secs", type=int, default=0, help="For reap/reaper: only stop non-running VMs idle >= N seconds (default 0 = all idle).")
+    p_cb.add_argument("--interval", type=int, default=30, help="For reaper: poll interval in seconds.")
+    p_cb.add_argument("--force", action="store_true", help="For reap: stop sessions even if marked running.")
+    p_cb.add_argument("--push-panel", action="store_true", help="For reap/reaper: refresh Fleet Control Panel after stopping VMs.")
     p_cb.add_argument("--resolve-emails", action="store_true")
 
     args = ap.parse_args()

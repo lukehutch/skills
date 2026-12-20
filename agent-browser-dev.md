@@ -130,33 +130,54 @@ python3 "$FLEET_DIR/fleet_resources.py" run-pi gemini0 --mode oauth --prompt-fil
 python3 "$FLEET_DIR/fleet_resources.py" run-pi api0 --mode api-key --prompt-file /tmp/task.txt --cwd /path/to/repo --model gemini-4-neon:xhigh
 ```
 
-### (4) Multi-Account Google Colab Offload (`--high-mem` Farm, Non-PMU Compute Only)
+### (4) Multi-Account Google Colab Offload (`--high-mem` Farm, Non-PMU Compute Only — Full `/colab-offload` Protocol)
 
 Each Ultra account gets its own completely separate Colab login directory `~/.colab/profiles/<name>/` containing:
 - `gcloud/` (`CLOUDSDK_CONFIG=~/.colab/profiles/<name>/gcloud`)
 - `adc.json` -> `gcloud/application_default_credentials.json` (`GOOGLE_APPLICATION_CREDENTIALS`)
 - `sessions.json` (`colab --auth=adc --config ~/.colab/profiles/<name>/sessions.json`)
 
-See [`colab-offload.md`](colab-offload.md) for full VM shapes, detached job patterns, and budget math. Each Ultra account typically supports up to **`5` `--high-mem` (`8-core / 50 GB RAM / 226 GB disk`, `0.26 CU/hr`)** VMs simultaneously; `fleet_resources.py colab provision` spreads VMs round-robin across all logged-in Ultra accounts and automatically spills to the next Ultra account on `Allocation refused (precondition failed)`.
+**CRITICAL — MANDATORY IDLE-VM REAPING (Never Leave Warm Unused Colab VMs Burning Credits!):**
+- Colab bills per **live VM** whether busy or idle, and Colab itself does **not** stop an idle VM for ~45 minutes.
+- **ALWAYS kill & reap any Colab VM that is not actively executing a job:**
+  1. `fleet_resources.py colab exec` **auto-stops the VM immediately when the command finishes** by default (matching `colab run`). Pass `--keep` ONLY when you are chaining another job onto that exact VM within `< 60s`, and still call `fleet_resources.py colab reap --push-panel` the instant the batch finishes!
+  2. `gemini_backend.py watch --daemon` automatically invokes `fleet_resources.py colab reap --idle-secs 120 --push-panel` every 90s (tunable via `--reap-idle-colab-secs`) so any forgotten idle VM across all Ultra accounts is killed automatically without LLM intervention. You can also run `fleet_resources.py colab reaper --idle-secs 60 --push-panel` standalone.
+  3. On `Allocation refused (precondition failed)`: immediately reap idle VMs (`fleet_resources.py colab reap --idle-secs 60`), then retry or spill to the next Ultra account.
+
+**Measured VM Shapes, Costs & Per-Account Limits (from `/colab-offload`):**
+| Shape (`colab new` flags) | Cores | RAM | Disk | Cost (CU/hr) | Account Limit (typical) | Use Case |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| Standard CPU *(none)* | 2 | 12 GB | 226 GB | `0.08` | ~5 | Tiny already-built checks only (~4.6× slower cold Rust build -> costs MORE CU than `hm`!) |
+| **High-Mem CPU (`--high-mem`)** | **8** | **50 GB** | **226 GB** | **`0.26`** | **~5 / Ultra acct** | **Default workhorse** (`0.033 CU/core-hr`; best value for builds, test suites, fuzzing, `llvm-cov`) |
+| T4 (`--gpu T4`) / T4-hm | 2 / 8 | 12 / 50 GB | 226 GB | `1.15` / `1.57` | ~3 | CUDA GPU work |
+| L4 (`--gpu L4`) | 12 | 52 GB | 226 GB | `1.94` | ~3 | Fast GPU benchmarks / 12-core overflow |
+| A100 (`--gpu A100`) | 12 | 83 GB | 226 GB | `6.73` | — | Heavy GPU compute only (reap within 60s of idle!) |
+
+**Reliable Long-Job & Workspace Rules on Colab VMs (copied from `/colab-offload`):**
+- **NEVER run `ZED_BENCH_REQUIRE_PMU=1` hardware-PMU benchmarks on Colab** (cloud containers lack hardware perf counters; `fleet_resources.py colab exec` refuses them fail-closed). Always run hardware-PMU scaling on local unloaded Core 0.
+- **Connection drops & detached runs:** `colab exec --timeout S` counts seconds *without output* (default 30s) and connections can drop mid-run. For jobs `> 60s`, pack source as one tarball (`git ls-files -z | tar --null -T - -czf src.tgz`), upload once, launch detached in its own session (`setsid nohup bash /content/job/run.sh $TOKEN > /content/job/run.log 2>&1 & echo $! > /content/job/pgid`), confirm launch, poll a split-string token (`echo "JOB""DONE"` / `kill -0 $(cat pgid)`), pack results into one tarball, download, kill session (`pkill -s $(cat pgid)` + `rm -rf /content/job`), and **reap the VM** when done.
+- **Incremental cache hygiene when chaining jobs on a kept VM:** Never unpack tarballs directly over a cached Cargo tree (`tar` restores old mtimes, causing stale incremental builds). Sync into a fixed build dir via `rsync -rlpc --delete` (checksum, no `-t`). Install missing `lld`/`gawk`/`time` if needed (`apt-get install -y -qq lld gawk time`). Note Ubuntu LLD writes `Linker: Ubuntu LLD ...`, and overlayfs `/tmp` returns `EOPNOTSUPP` for `O_TMPFILE`.
+- **OOM thread-halving backoff:** Run heavy test binaries at `--test-threads=8`, halving (`4 -> 2 -> 1`) automatically on `SIGKILL` / `signal: 9` / `memory allocation of .* failed`.
+- **Ignore harmless `gcloud` quota-project warning:** When running `fleet_resources.py login colab <profile>`, ignore `WARNING: Cannot find a quota project to add to ADC` and do **NOT** run `gcloud auth application-default set-quota-project` — Colab uses the consumer `colaboratory` OAuth scope directly.
 
 ```bash
 # Log into Colab once per Ultra account (isolated gcloud + ADC + sessions dir):
-# NOTE: Ignore gcloud's harmless `WARNING: Cannot find a quota project to add to ADC` message
-# and do NOT run `gcloud auth application-default set-quota-project` — Colab uses the consumer
-# `colaboratory` OAuth scope directly and does not use a GCP quota project.
 python3 "$FLEET_DIR/fleet_resources.py" login colab gemini7
 
 # Check compute unit balances & active VMs across ALL Ultra Colab accounts:
 python3 "$FLEET_DIR/fleet_resources.py" colab status
 
 # Provision up to N high-mem VMs spread across all Ultra accounts (max 5 hm/account):
-python3 "$FLEET_DIR/fleet_resources.py" colab provision --count 15 --max-hm-per-acct 5
+python3 "$FLEET_DIR/fleet_resources.py" colab provision --count 8 --max-hm-per-acct 5
 
-# Run a non-PMU build/test/fuzz/coverage command on a Colab VM (refuses ZED_BENCH_REQUIRE_PMU=1!):
-python3 "$FLEET_DIR/fleet_resources.py" colab exec --profile gemini0 --session hm_gemini0_1 --cmd "nproc; free -g; df -h /"
+# Run a non-PMU job (auto-stops the VM on exit unless --keep is passed; refuses ZED_BENCH_REQUIRE_PMU=1!):
+python3 "$FLEET_DIR/fleet_resources.py" colab exec --profile gemini0 --session hm_gemini0_1 --cmd "nproc; free -g"
 
-# Always stop VMs when finished so compute units stop burning:
-python3 "$FLEET_DIR/fleet_resources.py" colab reap
+# Immediately stop & reap ALL idle Colab VMs across all accounts and refresh the dashboard:
+python3 "$FLEET_DIR/fleet_resources.py" colab reap --push-panel
+
+# Or reap only VMs idle >= 60s (never touching actively running VMs):
+python3 "$FLEET_DIR/fleet_resources.py" colab reap --idle-secs 60 --push-panel
 ```
 
 ### Priority-Ordered Batch Dispatch
@@ -281,8 +302,8 @@ Multiple independent `agy` sessions can share the same Chrome `gemini-pool` brow
 | **`WORKING`** | `candState == [1]` and `(respId, stepCount, lastStep)` changed within `< 15m` (`< 8m` if `stepCount == 0`) | Keep waiting — ignore any false UI error overlay. |
 | **`ZOMBIE`** | `candState == [1]` and `(respId, stepCount, lastStep)` unchanged for `>= 15m` (`>= 8m` at `0` steps) | Send `NkpXw` abort (`[1] -> [2]`) then immediately submit `Continue` prompt (capped at 2 auto-restarts per conv). |
 | **`DONE+DL`** | `candState == [2]`, `dlUrls.length > 0`, and `respId != ackedRespId` | Download `.zip` directly via `&authuser=<K>` into `/tmp/harvest_<name>/`, audit & merge, call `mark_acked(...)` → broadcasts `ACK` to flip panel card to **`IDLE`**. |
-| **`APPROVAL`** | `candState == [2]`, `0` download URLs, `respTail` matches `Are you sure you want to proceed with this action?` or `action_card_content/` | Auto-approve genuine Computer Use `Confirm`/`Allow`/`Proceed` cards via `executeSubscription`, **strictly declining** Google Apps/Drive connectors and the **"Hand off tasks to Gemini"** personal-assistant dialog (always click/select **"No thank you"**; never accept/enable it), then verify `candState == [1]`. |
-| **`RESUME`** | `candState == [2]`, `0` download URLs, `respTail` or `lastStep` matches sandbox stop, `"reply Continue"`, `"Restarting your session to resume"`, `"final .zip packaging"`, `"Gemini can't respond right now"`, or `"Try again later."` | Auto-submit standard `Continue` prompt (respecting `>= 60s` per-account cooldown) so paused sandboxes pick up cleanly without resetting workspace. |
+| **`APPROVAL`** | `candState == [2]`, `0` download URLs, `hasApprovalCard` in `rawTurn` (`remyConfirmationCard`, `action_card_content`, `"Hand off tasks to Gemini"`, `"Are you sure you want to proceed"`) | **Instant non-LLM programmatic approval (`watch` defaults ON):** Auto-approves genuine Computer Use `Confirm`/`Allow`/`Proceed`/`Run` cards via direct GraphQL `executeSubscription` (zero tabs, zero popups, zero LLM intervention!), **strictly declining** Google Apps/Drive connectors and automatically sending **"No thank you"** on **"Hand off tasks to Gemini"** dialogs, then verifies `candState == [1]`. |
+| **`RESUME`** | `candState == [2]`, `0` download URLs, `isFailedTurn` / empty mid-run stop / `respTail` or `lastStep` matches sandbox stop, `"Resume"`, `"Continue"`, `"Try again"`, `"Something went wrong"`, `"Gemini can't respond right now"`, or `DONE_WAIT` with 0 zips | **Instant non-LLM programmatic injection (`watch` defaults ON):** Immediately injects `"Resume / Try again — ..."` (or `"Resume — ..."`) + workspace continuation prompt at `4 Neon High` (`THINKING_LEVEL_EXTENDED`) via direct GraphQL API (up to 5/acct/cycle, `4s` fast-retry interval whenever any pending resume/approval remains) without resetting workspace or waiting for LLM intervention. |
 | **`IDLE`** | `candState == [2]` and `respId == ackedRespId` (or clean finished state) | Ready for next task assignment (displays `"Done + output downloaded; idle"` in Fleet Panel). |
 
 ### 100% Zero-Tab Direct GraphQL Writes (Prompts, Resumes, New Workers & Safe Approvals)

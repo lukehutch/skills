@@ -936,6 +936,8 @@ def backend_scan(items: list[dict] | None = None, spacing_ms: int = 1200) -> lis
         const dlUrls = [...new Set(rawTurn.match(/https:\\/\\/contribution\\.usercontent\\.google\\.com\\/download[^"\\\\]+/g) || [])]
           .map(u => u.replace(/\\\\u003d/g, '=').replace(/\\\\u0026/g, '&'));
         const zipNames = [...new Set(rawTurn.match(/[A-Za-z0-9._-]+\\.zip/g) || [])].filter(z => !z.startsWith('u003d'));
+        const hasApprovalCard = /remyConfirmationCard|action_card_content|hand\\s+off\\s+tasks\\s+to\\s+gemini|are\\s+you\\s+sure\\s+you\\s+want\\s+to\\s+proceed/i.test(rawTurn);
+        const isFailedTurn = /responseFailed|something\\s+went\\s+wrong|try\\s+again\\s+later|can['’]?t\\s+respond\\s+right\\s+now|resource\\s+has\\s+been\\s+exhausted/i.test(rawTurn);
         const tsSec = Array.isArray(t?.[4]) ? t[4][0] : null;
         results.push({{
           name: item.name,
@@ -954,6 +956,8 @@ def backend_scan(items: list[dict] | None = None, spacing_ms: int = 1200) -> lis
           respTail: respText.slice(-500).replace(/\\s+/g, ' '),
           dlUrls,
           zipNames: zipNames.slice(0, 6),
+          hasApprovalCard,
+          isFailedTurn,
         }});
       }}
     }} catch (e) {{
@@ -987,12 +991,14 @@ def backend_scan(items: list[dict] | None = None, spacing_ms: int = 1200) -> lis
 
 APPROVAL_TAIL_RE = re.compile(
     r"are\s+you\s+sure\s+you\s+want\s+to\s+proceed\s+with\s+this\s+action\?"
-    r"|googleusercontent\.com/action_card_content/",
+    r"|googleusercontent\.com/action_card_content/"
+    r"|hand\s+off\s+tasks\s+to\s+gemini"
+    r"|remyConfirmationCard",
     re.I,
 )
 
 RESUME_TAIL_RE = re.compile(
-    r"(?:(?:reply|send|say)\s+(?:with\s+)?(?:a\s+(?:\w+\s+){0,2})?(?:\([^)]*\)\s*)?[\*\"'`]*(?:to\s+)?(?:continue|resume)[\*\"'`]*"
+    r"(?:(?:reply|send|say)\s+(?:with\s+)?(?:a\s+(?:\w+\s+){0,2})?(?:\([^)]*\)\s*)?[\*\"'`]*(?:to\s+)?(?:continue|resume|try\s+again)[\*\"'`]*"
     r"|(?:from|on)\s+(?:the|this|your)\s+persisted\s+workspace"
     r"|sandbox\s+vm\s+enter(?:ed|ing)\s+a\s+stopped\s+state"
     r"|resume\s+directly\s+from"
@@ -1026,7 +1032,10 @@ RESUME_TAIL_RE = re.compile(
     r"|(?:zip|package|bundle)\s+`?BASE_COMMIT\.txt`?"
     r"|git\s+apply\s+--check\s+(?:changes\.patch)?"
     r"|gemini\s+can['’]?t\s+respond\s+right\s+now"
-    r"|try\s+again\s+later\.?)",
+    r"|something\s+went\s+wrong"
+    r"|try\s+again(?:\s+later)?\.?"
+    r"|click\s+[\*\"'`]?(?:resume|continue|try\s+again)[\*\"'`]?"
+    r"|resource\s+has\s+been\s+exhausted)",
     re.I,
 )
 
@@ -1133,10 +1142,14 @@ def classify_and_update_state(scan: list[dict], zombie_mins: float = 10.0, zero_
             is_acked = bool(resp_id and ack_info.get("respId") == resp_id)
             has_dl = bool(r.get("dlUrls"))
             resp_tail = str(r.get("respTail") or "")
-            wants_approval = (not has_dl) and bool(APPROVAL_TAIL_RE.search(resp_tail))
+            wants_approval = (not has_dl) and (
+                bool(r.get("hasApprovalCard"))
+                or bool(APPROVAL_TAIL_RE.search(resp_tail))
+            )
             empty_mid_run_stop = (not has_dl) and (not is_acked) and int(r.get("respLen") or 0) == 0 and step_count > 0
             wants_resume = (not has_dl) and (not wants_approval) and (
                 empty_mid_run_stop
+                or bool(r.get("isFailedTurn"))
                 or bool(RESUME_TAIL_RE.search(resp_tail))
                 or bool(RESUME_TAIL_RE.search(last_step))
             )
@@ -1837,7 +1850,7 @@ def backend_prompt_batch(
             continue
 
         prev_ts = last_acct_ts.get(acct, 0.0)
-        wait_acct = 4.0 - (time.time() - prev_ts)
+        wait_acct = 2.0 - (time.time() - prev_ts)
         if prev_ts > 0 and wait_acct > 0:
             time.sleep(wait_acct)
 
@@ -2122,7 +2135,7 @@ def backend_approve_batch(
         acct = int(tgt["acct"])
         cid = tgt["convId"]
         prev_ts = last_acct_ts.get(acct, 0.0)
-        wait_acct = 4.0 - (time.time() - prev_ts)
+        wait_acct = 2.0 - (time.time() - prev_ts)
         if prev_ts > 0 and wait_acct > 0:
             time.sleep(wait_acct)
 
@@ -2163,10 +2176,9 @@ def backend_approve_batch(
       ...(card?.primaryButtons || []),
     ];
     const noBtn = allBtns.find(a => /no\\s+thank\\s*you|no\\s+thanks|not\\s+now|dismiss/i.test(String(a?.labelText || '')));
-    if (!noBtn?.action?.userQuery) {{
-      return JSON.stringify({{ ok: false, refused: 'handoff_personal_assistant_dialog', cardHeader: card.headerText || '', cardBody: (card.bodyText || '').slice(0, 160) }});
-    }}
-    actionQuery = String(noBtn.action.userQuery);
+    actionQuery = noBtn?.action?.userQuery
+      ? String(noBtn.action.userQuery)
+      : 'No thank you — decline personal assistant handoff and continue my task.';
   }} else if (card && DENY_RE.test(cardTxt)) {{
     return JSON.stringify({{ ok: false, refused: 'google_connector_dialog', cardHeader: card.headerText || '', cardBody: (card.bodyText || '').slice(0, 160) }});
   }} else {{
@@ -2184,7 +2196,7 @@ def backend_approve_batch(
   }});
   let verify = null;
   if (send.ok) {{
-    await new Promise(r => setTimeout(r, 2500));
+    await new Promise(r => setTimeout(r, 1500));
     try {{
       const q1 = await gqlExecuteQuery(acct, 'SavedConversationPageQuery', {{ conversationId: 'c_' + cid }});
       const n1 = q1?.body?.data?.viewer?.conversationTurns?.edges?.[0]?.node;
@@ -2488,7 +2500,12 @@ def cmd_watch(args: argparse.Namespace) -> None:
             auto_download_dir = f"/tmp/fleet_dl_{project}"
         if not events_jsonl:
             events_jsonl = f"/tmp/fleet_dl_{project}/events.jsonl"
-    auto_resume_wait = bool(getattr(args, "auto_resume_wait", False))
+    auto_resume_wait = not bool(getattr(args, "no_auto_resume_wait", False))
+    auto_approve = not bool(getattr(args, "no_auto_approve", False))
+    auto_resume = not bool(getattr(args, "no_auto_resume", False))
+    auto_abort_zombies = not bool(getattr(args, "no_auto_abort_zombies", False))
+    reap_idle_colab_secs = int(getattr(args, "reap_idle_colab_secs", 120) or 0)
+    last_colab_reap_ts = 0.0
     deadline = float("inf") if daemon_mode else (time.time() + args.timeout)
     cycle = 0
     zombie_restarts: dict[str, int] = {}
@@ -2608,7 +2625,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
                     file=sys.stderr,
                     flush=True,
                 )
-        if janitor_jobs and args.auto_resume:
+        if janitor_jobs and auto_resume:
             jres = backend_prompt_batch(
                 janitor_jobs,
                 stagger_s=1.5,
@@ -2642,9 +2659,9 @@ def cmd_watch(args: argparse.Namespace) -> None:
             and time.time() >= acct_backoff_until.get(int(r["acct"]), 0.0)
         ]
         auto_approved_log = []
-        if approvals and (args.auto_approve or args.auto_resume):
+        if approvals and (auto_approve or auto_resume):
             picked_ap = approvals[:48]
-            approved = backend_approve_batch(picked_ap, stagger_s=1.0, return_home=True, model=args.model, effort=args.effort)
+            approved = backend_approve_batch(picked_ap, stagger_s=0.6, return_home=True, model=args.model, effort=args.effort)
             auto_approved_log = approved
             for ap in approved:
                 if ap.get("ok"):
@@ -2653,6 +2670,8 @@ def cmd_watch(args: argparse.Namespace) -> None:
                             r["kind"] = "LIVE"
                             r["respId"] = (ap.get("send") or {}).get("reqId") or r.get("respId")
                             r["lastStep"] = "Approved — running…"
+                elif "1095" in str((ap.get("send") or {}).get("errSnippet") or ""):
+                    acct_backoff_until[int(ap.get("acct", -1))] = time.time() + 30.0
             print(f"BACKEND_AUTO_APPROVED project={project or '*'} cycle={cycle} count={len(approved)} pending={len(approvals)-len(picked_ap)} results={json.dumps(approved)}", file=sys.stderr, flush=True)
             if any(x.get("blocked") for x in approved):
                 ev = {"event": "hub_blocked_requires_user", "project": project, "cycle": cycle, "approved": approved}
@@ -2660,7 +2679,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 if not daemon_mode:
                     return
 
-        # 2. Immediately clear ALL DONE_RESUME (and optional empty-zip DONE_WAIT) workers
+        # 2. Immediately clear ALL DONE_RESUME (and empty-zip DONE_WAIT / failed-turn) workers via direct API injection
         resumes = [
             r for r in enriched
             if r["kind"] == "DONE_RESUME"
@@ -2668,7 +2687,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
         ]
         pending_same_acct_resumes = 0
         auto_resumed_log = []
-        if resumes and args.auto_resume:
+        if resumes and auto_resume:
             resumes.sort(key=lambda r: (-int(r.get("ageSecs") or 0), r["acct"], r["name"]))
             now_ts = time.time()
             jobs_rs: list[tuple[dict, str]] = []
@@ -2682,16 +2701,20 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 if acct in janitor_needed_accts or (now_ts - janitor_last_ts.get(acct, 0.0)) < 120.0:
                     # Wait for the account's janitor to finish clearing /dev/vdb before resuming siblings
                     continue
-                if per_acct_sent.get(acct, 0) >= 3:
-                    # Cap to <=3 turn starts per account per cycle to avoid bardErrorCode 1095 burst limit
+                if per_acct_sent.get(acct, 0) >= 5:
+                    # Cap to <=5 turn starts per account per cycle to avoid bardErrorCode 1095 burst limit
                     continue
                 per_acct_sent[acct] = per_acct_sent.get(acct, 0) + 1
-                jobs_rs.append((r, DEFAULT_CONTINUE_PROMPT))
+                if r.get("isFailedTurn") or int(r.get("respLen") or 0) == 0:
+                    prompt_txt = "Resume / Try again — " + DEFAULT_CONTINUE_PROMPT
+                else:
+                    prompt_txt = "Resume — " + DEFAULT_CONTINUE_PROMPT
+                jobs_rs.append((r, prompt_txt))
             pending_same_acct_resumes = max(0, len(resumes) - len(jobs_rs))
             resumed = (
                 backend_prompt_batch(
                     jobs_rs,
-                    stagger_s=1.2,
+                    stagger_s=0.8,
                     return_home=True,
                     model=args.model,
                     effort=args.effort,
@@ -2702,7 +2725,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
             )
             for rs in resumed:
                 if not rs.get("ok") and "1095" in str((rs.get("send") or {}).get("errSnippet") or ""):
-                    acct_backoff_until[int(rs.get("acct", -1))] = time.time() + 45.0
+                    acct_backoff_until[int(rs.get("acct", -1))] = time.time() + 30.0
             auto_resumed_log = resumed
             for rs in resumed:
                 if rs.get("ok"):
@@ -2724,9 +2747,9 @@ def cmd_watch(args: argparse.Namespace) -> None:
         resumed_z_log: list[dict] = []
         stuck_repeat: list[dict] = []
         if zombies:
-            stuck_repeat = [z for z in zombies if zombie_restarts.get(z["name"], 0) >= 3]
-            eligible_z = [z for z in zombies if zombie_restarts.get(z["name"], 0) < 3]
-            if args.auto_abort_zombies and eligible_z:
+            stuck_repeat = [z for z in zombies if zombie_restarts.get(z["name"], 0) >= 5]
+            eligible_z = [z for z in zombies if zombie_restarts.get(z["name"], 0) < 5]
+            if auto_abort_zombies and eligible_z:
                 by_a: dict[int, list[dict]] = {}
                 for z in eligible_z:
                     by_a.setdefault(z["acct"], []).append(z)
@@ -2741,15 +2764,15 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 for z in batch_z:
                     ares = backend_abort(z, resp_id=z.get("respId"), verify=True)
                     aborted_z_log.append({"name": z["name"], "acct": z["acct"], "convId": z["convId"], "abort": ares})
-                    time.sleep(0.5)
-                if args.auto_resume and batch_z:
+                    time.sleep(0.4)
+                if auto_resume and batch_z:
                     ok_z = [z for z, a in zip(batch_z, aborted_z_log) if a["abort"].get("ok")]
                     if ok_z:
                         for z in ok_z:
                             zombie_restarts[z["name"]] = zombie_restarts.get(z["name"], 0) + 1
                         resumed_z_log = backend_prompt_batch(
-                            [(z, DEFAULT_CONTINUE_PROMPT) for z in ok_z],
-                            stagger_s=1.0,
+                            [(z, "Resume / Try again — " + DEFAULT_CONTINUE_PROMPT) for z in ok_z],
+                            stagger_s=0.8,
                             return_home=True,
                             model=args.model,
                             effort=args.effort,
@@ -2783,9 +2806,9 @@ def cmd_watch(args: argparse.Namespace) -> None:
         actionable = [
             r for r in enriched
             if r["kind"] == "DONE+DL"
-            or (r["kind"] == "DONE_WAIT" and not (auto_resume_wait and args.auto_resume and not (r.get("dlUrls") or [])))
-            or (r["kind"] == "DONE_RESUME" and not args.auto_resume)
-            or (r["kind"] == "DONE_APPROVAL" and not (args.auto_approve or args.auto_resume))
+            or (r["kind"] == "DONE_WAIT" and not (auto_resume_wait and auto_resume and not (r.get("dlUrls") or [])))
+            or (r["kind"] == "DONE_RESUME" and not auto_resume)
+            or (r["kind"] == "DONE_APPROVAL" and not (auto_approve or auto_resume))
         ]
         if actionable:
             downloads = []
@@ -2822,9 +2845,26 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 print(json.dumps(ev, indent=2), flush=True)
                 return
 
-        if not daemon_mode and zombies and (stuck_repeat or not args.auto_abort_zombies):
+        if not daemon_mode and zombies and (stuck_repeat or not auto_abort_zombies):
             print(json.dumps({"event": "zombies", "project": project, "cycle": cycle, "zombies": stuck_repeat or zombies, "aborted": aborted_z_log, "resumed": resumed_z_log}, indent=2), flush=True)
             return
+
+        # 5. Automatic idle Colab VM reaper (never leave warm unused Colab VMs burning CU!)
+        if daemon_mode and reap_idle_colab_secs > 0 and (time.time() - last_colab_reap_ts) >= 90.0:
+            last_colab_reap_ts = time.time()
+            fr_py = pathlib.Path(__file__).resolve().parent / "fleet_resources.py"
+            if fr_py.is_file():
+                try:
+                    cr = subprocess.run(
+                        [sys.executable, str(fr_py), "colab", "reap", "--idle-secs", str(reap_idle_colab_secs), "--push-panel"],
+                        capture_output=True,
+                        text=True,
+                        timeout=45,
+                    )
+                    if '"stopped": [' in (cr.stdout or "") and '"session"' in (cr.stdout or ""):
+                        print(f"BACKEND_COLAB_REAPED project={project or '*'} cycle={cycle} out={cr.stdout.strip()[:400]}", file=sys.stderr, flush=True)
+                except Exception as exc:
+                    print(f"BACKEND_COLAB_REAP_ERR cycle={cycle}: {exc}", file=sys.stderr, flush=True)
 
         counts = {}
         for r in enriched:
@@ -2836,7 +2876,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
             flush=True,
         )
         has_more_work = pending_same_acct_resumes > 0 or len(approvals) > len(auto_approved_log) or (len(zombies) > len(resumed_z_log) + len(stuck_repeat))
-        eff_interval = 10.0 if has_more_work else float(args.interval)
+        eff_interval = 4.0 if has_more_work else float(args.interval)
         sleep_s = eff_interval if daemon_mode else min(eff_interval, max(1.0, deadline - time.time()))
         if sleep_s <= 0:
             break
@@ -2955,14 +2995,19 @@ def main() -> None:
     sp_w = sub.add_parser("watch", help="Direct backend watcher (multi-agy cooperative via --project <projName>).")
     sp_w.add_argument("--project", default=None, help="Only manage workers belonging to this project (and claim ONLY unnamed free workers).")
     sp_w.add_argument("--timeout", type=int, default=1800)
-    sp_w.add_argument("--interval", type=int, default=180)
-    sp_w.add_argument("--spacing-ms", type=int, default=1800)
+    sp_w.add_argument("--interval", type=int, default=12)
+    sp_w.add_argument("--spacing-ms", type=int, default=500)
     sp_w.add_argument("--zombie-mins", type=float, default=12.0)
-    sp_w.add_argument("--zero-step-zombie-mins", type=float, default=6.0)
-    sp_w.add_argument("--auto-abort-zombies", action="store_true")
-    sp_w.add_argument("--auto-approve", action="store_true")
-    sp_w.add_argument("--auto-resume", action="store_true")
-    sp_w.add_argument("--auto-resume-wait", action="store_true", help="Also auto-resume empty-zip DONE_WAIT workers.")
+    sp_w.add_argument("--zero-step-zombie-mins", type=float, default=5.0)
+    sp_w.add_argument("--auto-abort-zombies", action="store_true", default=True)
+    sp_w.add_argument("--no-auto-abort-zombies", action="store_true")
+    sp_w.add_argument("--auto-approve", action="store_true", default=True)
+    sp_w.add_argument("--no-auto-approve", action="store_true")
+    sp_w.add_argument("--auto-resume", action="store_true", default=True)
+    sp_w.add_argument("--no-auto-resume", action="store_true")
+    sp_w.add_argument("--auto-resume-wait", action="store_true", default=True, help="Also auto-resume empty-zip DONE_WAIT workers (default ON).")
+    sp_w.add_argument("--no-auto-resume-wait", action="store_true")
+    sp_w.add_argument("--reap-idle-colab-secs", type=int, default=120, help="Auto-reap unused Colab VMs idle >= N seconds (0 disables; default 120s).")
     sp_w.add_argument("--auto-download-dir", default="")
     sp_w.add_argument("--daemon", action="store_true", help="Run continuously without exiting on downloads.")
     sp_w.add_argument("--events-jsonl", default="", help="Append JSONL download/blocker events to this file in --daemon mode.")
