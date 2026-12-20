@@ -1033,13 +1033,14 @@ RESUME_TAIL_RE = re.compile(
 DISK_FULL_RE = re.compile(
     r"(?:no\s+space\s+left\s+on\s+device"
     r"|enospc"
-    r"|disk\s+(?:exhaustion|shortage|full|space\s+shortage|space\s+is\s+exhausted)"
+    r"|disk\s+(?:exhaustion|shortage|full|space\s+(?:shortage|limit|is\s+exhausted))"
     r"|exhausted\s+vm\s+disk\s+space"
-    r"|out\s+of\s+disk\s+space"
+    r"|out\s+of\s+(?:disk\s+)?space"
     r"|free\s+inodes"
     r"|/dev/vdb[^\n]{0,80}(?:100%|48\s*k|0\s*(?:b|k|m|bytes?)\s*(?:avail|free))"
     r"|clearing\s+space\s+on\s+your\s+(?:disk|device)"
-    r"|freeing\s+space\s+on\s+your\s+disk)",
+    r"|free(?:ing)?\s+(?:up\s+)?(?:disk\s+)?space"
+    r"|system\s+storage\s+details)",
     re.I,
 )
 
@@ -1064,8 +1065,8 @@ def build_account_janitor_prompt(acct: int) -> str:
         "3. Safely reclaim space & inodes:\n"
         "   a) Remove legacy pre-`mbx` shared target dirs: `rm -rf --one-file-system --preserve-root=all /working_dir/.zed_shared_target /working_dir/.zed_shared_target_* /working_dir/.shared_target* 2>/dev/null || true`\n"
         "   b) Delete ONLY orphaned `/working_dir/c_*` directories whose basename is NOT in `$LIVE_ALLOW` AND has no active process cwd in `/proc/[0-9]*/cwd` (`rm -rf --one-file-system --preserve-root=all \"$d\"`). Also remove non-dot, non-`$LIVE_ALLOW` stale checkout dirs or old `.zip` files directly under `/working_dir` with no active `/proc` cwd and no files modified in the last 30 min (`-mmin -30`).\n"
-        "   c) Inside `/working_dir/c_*`, delete ONLY stale `build/cargo/doc`, `target/doc`, and `build/cov` dirs with no files modified in the last 10 min (rustdoc HTML trees consume ~50,000 inodes each!). Also prune stale git worktrees (`git worktree prune`) in idle checkouts, `/working_dir/.tmp/*` (>30m), and `/tmp/rustc*`, `/tmp/zed_aot_*`, `/tmp/*.profraw` (>20m).\n"
-        "   d) Run `MBX_CACHE_DIR=/working_dir/.mbx/cache MBX_GC_MAX_TOTAL_SIZE=2GiB MBX_GC_MIN_FREE_SIZE=8GiB /working_dir/.mbx/bin/mbx gc || true` (NEVER delete `/working_dir/.mbx` itself!).\n"
+        "   c) Inside `/working_dir/c_*`, delete ONLY stale `build/cargo/doc`, `target/doc`, `build/cov`, `target/llvm-cov-target`, and `target/debug/incremental` dirs with no files modified in the last 10 min (rustdoc HTML trees consume ~50,000 inodes each!). Also remove redundant `/working_dir/.cargo/registry/cache/*.crate` (>60m), prune stale git worktrees (`git worktree prune`) in idle checkouts, `/working_dir/.tmp/*` (>30m), and `/tmp/rustc*`, `/tmp/zed_aot_*`, `/tmp/*.profraw` (>20m).\n"
+        "   d) Persist the multi-project allowlist (`mkdir -p /working_dir/.mbx/bin && printf '%s\\n' $LIVE_ALLOW | awk 'NF' > /working_dir/.mbx/live_allowlist.txt`), tighten & run `MBX_CACHE_DIR=/working_dir/.mbx/cache MBX_GC_MAX_TOTAL_SIZE=1.5GiB MBX_GC_MIN_FREE_SIZE=8GiB /working_dir/.mbx/bin/mbx gc || true` (NEVER delete `/working_dir/.mbx` itself!), and if `scripts/sandbox_mbx_env.sh` is present, `source scripts/sandbox_mbx_env.sh` so the persistent 90s `/working_dir/.mbx/bin/vm-disk-watchdog.sh` background guard is active.\n"
         "   e) If `/working_dir` still has `< 6 GiB` free or `< 150,000` free inodes, remove `build/cargo` / `target` inside idle (no file modified in last 20 min, no active proc) `$LIVE_ALLOW` checkouts (`mbx` restores them in seconds via hardlinks).\n"
         "4. Print AFTER stats: `df -h / /working_dir && df -hi /working_dir && du -sh /working_dir/* /working_dir/.[!.]* 2>/dev/null | sort -hr | head -n 25`\n"
         "5. Immediately proceed with your assigned task: use `git clone --depth 50` if cloning fresh, `source scripts/sandbox_mbx_env.sh`, immediately `rm -rf build/cargo/doc` after `cargo doc`, immediately `rm -rf build/cov` after coverage, immediately remove & prune any detached verification git worktree (`git worktree remove --force <wt> && git worktree prune`), and AFTER verifying & writing the `.zip` deliverable outside the repo dir, delete all no-longer-needed resources (`mbx_cleanup_after_zip` for one-off sessions so build trees + checkout are removed and ONLY the shared Mr. Boxington cache `/working_dir/.mbx` remains; or `mbx_cleanup_after_zip --keep-build` ONLY if the prompt explicitly told you to keep the build tree for session reuse). Do NOT stop to ask for confirmation."
@@ -2569,10 +2570,29 @@ def cmd_watch(args: argparse.Namespace) -> None:
         # gets first priority on the account's short-window burst quota (avoiding bardErrorCode 1095).
         now_ts = time.time()
         disk_hit_by_acct: dict[int, list[dict]] = {}
+        live_disk_stress_accts: set[int] = set()
         for r in enriched:
+            hit = bool(
+                DISK_FULL_RE.search(str(r.get("respTail") or ""))
+                or DISK_FULL_RE.search(str(r.get("lastStep") or ""))
+            )
+            if not hit:
+                continue
             if r["kind"] in ("DONE_RESUME", "DONE_WAIT") and not (r.get("dlUrls") or []):
-                if DISK_FULL_RE.search(str(r.get("respTail") or "")) or DISK_FULL_RE.search(str(r.get("lastStep") or "")):
-                    disk_hit_by_acct.setdefault(int(r["acct"]), []).append(r)
+                disk_hit_by_acct.setdefault(int(r["acct"]), []).append(r)
+            elif r["kind"] == "LIVE" and int(r.get("ageSecs") or 0) >= 120:
+                live_disk_stress_accts.add(int(r["acct"]))
+        # If a LIVE worker has been stuck freeing disk space >=2m, pick any resumable sibling on that account
+        for acct in sorted(live_disk_stress_accts):
+            if acct not in disk_hit_by_acct:
+                sibs = [
+                    r for r in enriched
+                    if int(r["acct"]) == acct
+                    and r["kind"] in ("DONE_RESUME", "DONE_WAIT")
+                    and not (r.get("dlUrls") or [])
+                ]
+                if sibs:
+                    disk_hit_by_acct[acct] = sibs
         janitor_needed_accts: set[int] = set()
         janitor_jobs: list[tuple[dict, str]] = []
         for acct, dworkers in sorted(disk_hit_by_acct.items()):
