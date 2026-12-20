@@ -1703,10 +1703,18 @@ def cmd_colab(args: argparse.Namespace) -> int:
             return 2
         import base64 as _b64
         _b64_script = _b64.b64encode(("set -euo pipefail\n" + script_body.rstrip() + "\n").encode("utf-8")).decode("ascii")
+        # Stream bash output line-by-line through Python's IOPub stdout so long jobs never trip
+        # colab-cli's silence timeout (IPython's %%bash magic buffers until script exit!).
         cell = (
-            "%%bash\nset -euo pipefail\n"
-            f"python3 -c 'import base64,pathlib; pathlib.Path(\"/tmp/_colab_exec_job.sh\").write_bytes(base64.b64decode(\"{_b64_script}\"))'\n"
-            "bash /tmp/_colab_exec_job.sh </dev/null\n"
+            "import base64, pathlib, subprocess, sys\n"
+            f"pathlib.Path('/tmp/_colab_exec_job.sh').write_bytes(base64.b64decode({_b64_script!r}))\n"
+            "p = subprocess.Popen(['bash', '/tmp/_colab_exec_job.sh'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)\n"
+            "for line in p.stdout:\n"
+            "    sys.stdout.write(line)\n"
+            "    sys.stdout.flush()\n"
+            "rc = p.wait()\n"
+            "if rc != 0:\n"
+            "    raise SystemExit(rc)\n"
         )
         cmd = colab_base_cmd(pdir) + ["exec", "-s", args.session, "--timeout", str(args.timeout)]
         wid = f"colab:{args.profile}:{args.session}"
