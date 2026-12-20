@@ -2556,6 +2556,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
     janitor_last_ts: dict[int, float] = {}
     acct_backoff_until: dict[int, float] = {}
     acct_1095_streak: dict[int, int] = {}
+    pid_hold_seen_reqs: dict[int, set[str]] = {}
     print(
         f"WATCH_START project={project or '*'} daemon={daemon_mode} dispatch_dir={dispatch_dir} dl_dir={auto_download_dir}",
         file=sys.stderr,
@@ -2631,14 +2632,14 @@ def cmd_watch(args: argparse.Namespace) -> None:
         # even fork(), pinging the account keeps the broken container alive and prevents recycle!).
         now_ts = time.time()
         disk_hit_by_acct: dict[int, list[dict]] = {}
-        pid_hit_accts: set[int] = set()
+        pid_hit_by_acct: dict[int, list[dict]] = {}
         live_disk_stress_accts: set[int] = set()
         for r in enriched:
             rt = str(r.get("respTail") or "")
             ls = str(r.get("lastStep") or "")
             acct_i = int(r["acct"])
-            if PID_EXHAUST_RE.search(rt) or PID_EXHAUST_RE.search(ls):
-                pid_hit_accts.add(acct_i)
+            if (PID_EXHAUST_RE.search(rt) or PID_EXHAUST_RE.search(ls)) and r["kind"] in ("DONE_RESUME", "DONE_WAIT") and not (r.get("dlUrls") or []):
+                pid_hit_by_acct.setdefault(acct_i, []).append(r)
             hit = bool(DISK_FULL_RE.search(rt) or DISK_FULL_RE.search(ls))
             if not hit:
                 continue
@@ -2647,20 +2648,33 @@ def cmd_watch(args: argparse.Namespace) -> None:
             elif r["kind"] == "LIVE" and int(r.get("ageSecs") or 0) >= 120:
                 live_disk_stress_accts.add(acct_i)
         # On PID exhaustion (Errno 11), hold the account completely silent for 20 min so Google's
-        # sandbox recycles the container (preserving /working_dir), THEN run the janitor once fresh.
-        for acct in sorted(pid_hit_accts):
-            if now_ts >= acct_backoff_until.get(acct, 0.0) and (now_ts - janitor_last_ts.get(acct, 0.0)) >= 1200.0:
-                acct_backoff_until[acct] = now_ts + 1200.0
-                janitor_last_ts[acct] = now_ts
-                print(
-                    f"BACKEND_PID_RECYCLE_HOLD project={project or '*'} cycle={cycle} acct=u{acct} hold_s=1200",
-                    file=sys.stderr,
-                    flush=True,
-                )
-            for r in enriched:
-                if int(r["acct"]) == acct and r["kind"] in ("DONE_RESUME", "DONE_WAIT"):
-                    rem = int(max(1, round(acct_backoff_until.get(acct, now_ts) - now_ts)))
-                    r["lastStep"] = f"PID limit Errno 11 on u/{acct} — container recycle hold ({rem}s)"
+        # sandbox recycles the container (preserving /working_dir), THEN send ONE allowlist-guarded
+        # post-recycle janitor probe (never re-holding on the same stale reqId!).
+        for acct, pworkers in sorted(pid_hit_by_acct.items()):
+            seen = pid_hold_seen_reqs.setdefault(acct, set())
+            unseen = [r for r in pworkers if str(r.get("respId") or "") not in seen]
+            min_age_s = min(int(r.get("ageSecs") or 0) for r in pworkers)
+            if unseen and now_ts >= acct_backoff_until.get(acct, 0.0):
+                for r in pworkers:
+                    if r.get("respId"):
+                        seen.add(str(r["respId"]))
+                if min_age_s < 1200:
+                    hold_s = max(60, 1200 - min_age_s)
+                    acct_backoff_until[acct] = now_ts + hold_s
+                    print(
+                        f"BACKEND_PID_RECYCLE_HOLD project={project or '*'} cycle={cycle} acct=u{acct} hold_s={hold_s} min_age_s={min_age_s}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            if now_ts < acct_backoff_until.get(acct, 0.0):
+                for r in enriched:
+                    if int(r["acct"]) == acct and r["kind"] in ("DONE_RESUME", "DONE_WAIT"):
+                        rem = int(max(1, round(acct_backoff_until.get(acct, now_ts) - now_ts)))
+                        r["lastStep"] = f"PID limit Errno 11 on u/{acct} — container recycle hold ({rem}s)"
+            else:
+                # Hold expired (or stale Errno 11 already >=20m silent): route ONE worker to run
+                # the post-recycle janitor probe while keeping siblings quiet for that turn.
+                disk_hit_by_acct.setdefault(acct, []).extend(pworkers)
         # If a LIVE worker has been stuck freeing disk space >=2m, pick any resumable sibling on that account
         for acct in sorted(live_disk_stress_accts):
             if acct not in disk_hit_by_acct:
