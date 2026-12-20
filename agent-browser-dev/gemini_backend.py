@@ -2626,26 +2626,41 @@ def cmd_watch(args: argparse.Namespace) -> None:
             time.sleep(min(args.interval, max(1.0, deadline - time.time()) if not daemon_mode else args.interval))
             continue
 
-        # 0. Pre-detect accounts needing an ENOSPC disk janitor BEFORE approvals/resumes so the janitor
-        # gets first priority on the account's short-window burst quota (avoiding bardErrorCode 1095).
+        # 0. Pre-detect accounts needing an ENOSPC disk janitor OR a container-recycle cooldown on
+        # PID exhaustion (`[Errno 11] Resource temporarily unavailable` — when /execute_bash cannot
+        # even fork(), pinging the account keeps the broken container alive and prevents recycle!).
         now_ts = time.time()
         disk_hit_by_acct: dict[int, list[dict]] = {}
+        pid_hit_accts: set[int] = set()
         live_disk_stress_accts: set[int] = set()
         for r in enriched:
             rt = str(r.get("respTail") or "")
             ls = str(r.get("lastStep") or "")
-            hit = bool(
-                DISK_FULL_RE.search(rt)
-                or DISK_FULL_RE.search(ls)
-                or PID_EXHAUST_RE.search(rt)
-                or PID_EXHAUST_RE.search(ls)
-            )
+            acct_i = int(r["acct"])
+            if PID_EXHAUST_RE.search(rt) or PID_EXHAUST_RE.search(ls):
+                pid_hit_accts.add(acct_i)
+            hit = bool(DISK_FULL_RE.search(rt) or DISK_FULL_RE.search(ls))
             if not hit:
                 continue
             if r["kind"] in ("DONE_RESUME", "DONE_WAIT") and not (r.get("dlUrls") or []):
-                disk_hit_by_acct.setdefault(int(r["acct"]), []).append(r)
+                disk_hit_by_acct.setdefault(acct_i, []).append(r)
             elif r["kind"] == "LIVE" and int(r.get("ageSecs") or 0) >= 120:
-                live_disk_stress_accts.add(int(r["acct"]))
+                live_disk_stress_accts.add(acct_i)
+        # On PID exhaustion (Errno 11), hold the account completely silent for 20 min so Google's
+        # sandbox recycles the container (preserving /working_dir), THEN run the janitor once fresh.
+        for acct in sorted(pid_hit_accts):
+            if now_ts >= acct_backoff_until.get(acct, 0.0) and (now_ts - janitor_last_ts.get(acct, 0.0)) >= 1200.0:
+                acct_backoff_until[acct] = now_ts + 1200.0
+                janitor_last_ts[acct] = now_ts
+                print(
+                    f"BACKEND_PID_RECYCLE_HOLD project={project or '*'} cycle={cycle} acct=u{acct} hold_s=1200",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            for r in enriched:
+                if int(r["acct"]) == acct and r["kind"] in ("DONE_RESUME", "DONE_WAIT"):
+                    rem = int(max(1, round(acct_backoff_until.get(acct, now_ts) - now_ts)))
+                    r["lastStep"] = f"PID limit Errno 11 on u/{acct} — container recycle hold ({rem}s)"
         # If a LIVE worker has been stuck freeing disk space >=2m, pick any resumable sibling on that account
         for acct in sorted(live_disk_stress_accts):
             if acct not in disk_hit_by_acct:
@@ -2797,7 +2812,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
             now_after = time.time()
             for r in enriched:
                 until = acct_backoff_until.get(int(r["acct"]), 0.0)
-                if now_after < until and r["kind"] in ("DONE_RESUME", "DONE_WAIT"):
+                if now_after < until and r["kind"] in ("DONE_RESUME", "DONE_WAIT") and "PID limit" not in str(r.get("lastStep") or ""):
                     rem = int(max(1, round(until - now_after)))
                     r["lastStep"] = f"Quota 1095 on u/{r['acct']} (auto-retry in {rem}s)"
                     r["quota1095Until"] = int(until)
