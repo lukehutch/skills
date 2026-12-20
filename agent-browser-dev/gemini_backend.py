@@ -1059,9 +1059,21 @@ DISK_FULL_RE = re.compile(
     re.I,
 )
 
+PID_EXHAUST_RE = re.compile(
+    r"(?:errno\s*11"
+    r"|resource\s+temporarily\s+unavailable"
+    r"|hitting\s+its\s+process\s+limit"
+    r"|process\s+limit"
+    r"|pid\s+exhaustion"
+    r"|pids\.max"
+    r"|fork:\s*retry"
+    r"|cannot\s+fork)",
+    re.I,
+)
+
 
 def build_account_janitor_prompt(acct: int) -> str:
-    """Build an allowlist-guarded shared-VM disk janitor prompt for account `acct`.
+    """Build an allowlist-guarded shared-VM disk + PID janitor prompt for account `acct`.
 
     Protects EVERY live session on `acct` across ALL projects (`zed`, `pnp`, untagged)
     by reading `load_sessions_raw()` so another agy instance's active checkouts are NEVER touched.
@@ -1070,21 +1082,24 @@ def build_account_janitor_prompt(acct: int) -> str:
     live_cids = sorted({str(e["convId"]) for e in entries if int(e.get("acct", -1)) == int(acct) and e.get("convId")})
     allow_csv = " ".join(f"c_{c}" for c in live_cids)
     return (
-        f"URGENT SHARED-VM DISK JANITOR (run FIRST on account u{acct} before continuing your task): "
-        "`/working_dir` (`/dev/vdb`, 20 GiB XFS / ~471k inodes) ran out of disk space or inodes because "
-        "completed/released old conversations (`c_<deadConvId>`) and legacy pre-`mbx` dirs (`.zed_shared_target*`) "
-        "were left behind. Execute this SAFE, ALLOWLIST-GUARDED cleanup right now:\n"
-        "1. Print BEFORE stats: `df -h / /working_dir && df -hi /working_dir && du -sh /working_dir/* /working_dir/.[!.]* 2>/dev/null | sort -hr | head -n 35`\n"
+        f"URGENT SHARED-VM DISK & PID JANITOR (run FIRST on account u{acct} before continuing your task): "
+        "The shared sandbox container (`/working_dir` `/dev/vdb` 20 GiB / ~471k inodes + container `pids.max` process limit) "
+        "hit disk/inode exhaustion OR `[Errno 11] Resource temporarily unavailable` PID exhaustion because completed/released "
+        "conversations (`c_<deadConvId>`), stray background build/test/sleep processes, unused git worktrees, and old build "
+        "trees were left behind. Execute this SAFE, ALLOWLIST-GUARDED cleanup right now:\n"
+        "1. Print BEFORE stats: `ps -e --no-headers | wc -l; ps -eo pid,ppid,etime,comm,args | head -n 40; df -h / /working_dir && df -hi /working_dir && du -sh /working_dir/* /working_dir/.[!.]* 2>/dev/null | sort -hr | head -n 35`\n"
         f"2. EXACT live-session allowlist across ALL projects on u{acct} (NEVER delete these dirs, nor `.mbx`, `.cargo`, `.tmp`, `.zed_shared_bin`):\n"
         f"   `LIVE_ALLOW=\" {allow_csv} \"`\n"
-        "3. Safely reclaim space & inodes:\n"
+        "3. Safely clear stray/orphan PIDs FIRST (NEVER kill PID 1, your own shell/subshell, or the sandbox shell daemon):\n"
+        "   Inspect `/proc/[0-9]*/cwd` and `ps -eo pid,etimes,comm,args`: terminate (`kill -TERM`, then `kill -KILL` after 2s) ONLY stray/orphan `cargo`, `rustc`, `rust-lld`, `zedc`, `sleep`, `tail`, or `watch` processes whose `/proc/$pid/cwd` points into a dead `c_*` directory NOT in `$LIVE_ALLOW`, OR stuck orphaned `sleep`/`tail` pollers with `etimes > 600`.\n"
+        "4. Safely reclaim disk space & inodes:\n"
         "   a) Remove legacy pre-`mbx` shared target dirs: `rm -rf --one-file-system --preserve-root=all /working_dir/.zed_shared_target /working_dir/.zed_shared_target_* /working_dir/.shared_target* 2>/dev/null || true`\n"
         "   b) Delete ONLY orphaned `/working_dir/c_*` directories whose basename is NOT in `$LIVE_ALLOW` AND has no active process cwd in `/proc/[0-9]*/cwd` (`rm -rf --one-file-system --preserve-root=all \"$d\"`). Also remove non-dot, non-`$LIVE_ALLOW` stale checkout dirs or old `.zip` files directly under `/working_dir` with no active `/proc` cwd and no files modified in the last 30 min (`-mmin -30`).\n"
         "   c) Inside `/working_dir/c_*`, delete ONLY stale `build/cargo/doc`, `target/doc`, `build/cov`, `target/llvm-cov-target`, and `target/debug/incremental` dirs with no files modified in the last 10 min (rustdoc HTML trees consume ~50,000 inodes each!). Also remove redundant `/working_dir/.cargo/registry/cache/*.crate` (>60m), prune stale git worktrees (`git worktree prune`) in idle checkouts, `/working_dir/.tmp/*` (>30m), and `/tmp/rustc*`, `/tmp/zed_aot_*`, `/tmp/*.profraw` (>20m).\n"
         "   d) Persist the multi-project allowlist (`mkdir -p /working_dir/.mbx/bin && printf '%s\\n' $LIVE_ALLOW | awk 'NF' > /working_dir/.mbx/live_allowlist.txt`), tighten & run `MBX_CACHE_DIR=/working_dir/.mbx/cache MBX_GC_MAX_TOTAL_SIZE=1.5GiB MBX_GC_MIN_FREE_SIZE=8GiB /working_dir/.mbx/bin/mbx gc || true` (NEVER delete `/working_dir/.mbx` itself!), and if `scripts/sandbox_mbx_env.sh` is present, `source scripts/sandbox_mbx_env.sh` so the persistent 90s `/working_dir/.mbx/bin/vm-disk-watchdog.sh` background guard is active.\n"
         "   e) If `/working_dir` still has `< 6 GiB` free or `< 150,000` free inodes, remove `build/cargo` / `target` inside idle (no file modified in last 20 min, no active proc) `$LIVE_ALLOW` checkouts (`mbx` restores them in seconds via hardlinks).\n"
-        "4. Print AFTER stats: `df -h / /working_dir && df -hi /working_dir && du -sh /working_dir/* /working_dir/.[!.]* 2>/dev/null | sort -hr | head -n 25`\n"
-        "5. Immediately proceed with your assigned task: use `git clone --depth 50` if cloning fresh, `source scripts/sandbox_mbx_env.sh`, immediately `rm -rf build/cargo/doc` after `cargo doc`, immediately `rm -rf build/cov` after coverage, immediately remove & prune any detached verification git worktree (`git worktree remove --force <wt> && git worktree prune`), and AFTER verifying & writing the `.zip` deliverable outside the repo dir, delete all no-longer-needed resources (`mbx_cleanup_after_zip` for one-off sessions so build trees + checkout are removed and ONLY the shared Mr. Boxington cache `/working_dir/.mbx` remains; or `mbx_cleanup_after_zip --keep-build` ONLY if the prompt explicitly told you to keep the build tree for session reuse). Do NOT stop to ask for confirmation."
+        "5. Print AFTER stats: `ps -e --no-headers | wc -l; df -h / /working_dir && df -hi /working_dir && du -sh /working_dir/* /working_dir/.[!.]* 2>/dev/null | sort -hr | head -n 25`\n"
+        "6. Immediately proceed with your assigned task: use `git clone --depth 50` if cloning fresh, `source scripts/sandbox_mbx_env.sh`, immediately `rm -rf build/cargo/doc` after `cargo doc`, immediately `rm -rf build/cov` after coverage, immediately remove & prune any detached verification git worktree (`git worktree remove --force <wt> && git worktree prune`), and AFTER verifying & writing the `.zip` deliverable outside the repo dir, delete all no-longer-needed resources (`mbx_cleanup_after_zip` for one-off sessions so build trees + checkout are removed and ONLY the shared Mr. Boxington cache `/working_dir/.mbx` remains; or `mbx_cleanup_after_zip --keep-build` ONLY if the prompt explicitly told you to keep the build tree for session reuse). Do NOT stop to ask for confirmation."
     )
 
 
@@ -2617,9 +2632,13 @@ def cmd_watch(args: argparse.Namespace) -> None:
         disk_hit_by_acct: dict[int, list[dict]] = {}
         live_disk_stress_accts: set[int] = set()
         for r in enriched:
+            rt = str(r.get("respTail") or "")
+            ls = str(r.get("lastStep") or "")
             hit = bool(
-                DISK_FULL_RE.search(str(r.get("respTail") or ""))
-                or DISK_FULL_RE.search(str(r.get("lastStep") or ""))
+                DISK_FULL_RE.search(rt)
+                or DISK_FULL_RE.search(ls)
+                or PID_EXHAUST_RE.search(rt)
+                or PID_EXHAUST_RE.search(ls)
             )
             if not hit:
                 continue
