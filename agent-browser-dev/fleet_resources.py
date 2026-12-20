@@ -1620,7 +1620,12 @@ def _colab_list_sessions(profile_dir: Path) -> list[str]:
     )
     if r.returncode != 0:
         return []
-    return re.findall(r"\[([^\]]+)\]", r.stdout or "")
+    out: list[str] = []
+    for line in (r.stdout or "").splitlines():
+        m = re.match(r"^\s*\[([^\]]+)\]\s+\S", line)
+        if m and m.group(1).strip().lower() != "colab":
+            out.append(m.group(1).strip())
+    return out
 
 
 def cmd_colab(args: argparse.Namespace) -> int:
