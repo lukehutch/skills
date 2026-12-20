@@ -2774,6 +2774,14 @@ def cmd_watch(args: argparse.Namespace) -> None:
                             r["kind"] = "LIVE"
                             r["respId"] = (rs.get("send") or {}).get("reqId") or r.get("respId")
                             r["lastStep"] = "Resumed — running…"
+            # Annotate workers waiting on an account-level 1095 quota backoff so the UI shows why
+            now_after = time.time()
+            for r in enriched:
+                until = acct_backoff_until.get(int(r["acct"]), 0.0)
+                if now_after < until and r["kind"] in ("DONE_RESUME", "DONE_WAIT"):
+                    rem = int(max(1, round(until - now_after)))
+                    r["lastStep"] = f"Quota 1095 on u/{r['acct']} (auto-retry in {rem}s)"
+                    r["quota1095Until"] = int(until)
             print(f"BACKEND_AUTO_RESUMED project={project or '*'} cycle={cycle} count={len(resumed)} pending={pending_same_acct_resumes} results={json.dumps(resumed)}", file=sys.stderr, flush=True)
             if any(x.get("blocked") for x in resumed):
                 ev = {"event": "hub_blocked_requires_user", "project": project, "cycle": cycle, "resumed": resumed}
@@ -2794,17 +2802,17 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 for z in eligible_z:
                     by_a.setdefault(z["acct"], []).append(z)
                 batch_z: list[dict] = []
-                while by_a and len(batch_z) < 24:
+                while by_a and len(batch_z) < 6:
                     for a in sorted(list(by_a.keys())):
                         batch_z.append(by_a[a].pop(0))
                         if not by_a[a]:
                             del by_a[a]
-                        if len(batch_z) >= 24:
+                        if len(batch_z) >= 6:
                             break
                 for z in batch_z:
-                    ares = backend_abort(z, resp_id=z.get("respId"), verify=True)
+                    ares = backend_abort(z, resp_id=z.get("respId"), verify=False)
                     aborted_z_log.append({"name": z["name"], "acct": z["acct"], "convId": z["convId"], "abort": ares})
-                    time.sleep(0.4)
+                    time.sleep(0.25)
                 if auto_resume and batch_z:
                     ok_z = [z for z, a in zip(batch_z, aborted_z_log) if a["abort"].get("ok")]
                     if ok_z:
