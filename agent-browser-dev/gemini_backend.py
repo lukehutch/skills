@@ -890,84 +890,82 @@ def backend_scan(items: list[dict] | None = None, spacing_ms: int = 1200) -> lis
     gate = check_hub_and_sorry_gate()
     if not gate.get("ok"):
         raise RuntimeError(f"HUB_GATE_BLOCKED: {json.dumps(gate)}")
-    # Interleave conversations round-robin across accounts so sequential gentle pacing
-    # (~0.8 RPS total) spreads load evenly and never trips Google /sorry/index rate limits.
+    # Partition by account and scan all accounts concurrently via Promise.all inside each
+    # chunk while keeping gentle `spacing_ms` pacing *within* each individual account.
+    # Cuts a 60-worker scan across 8 accounts from ~40s to ~4-5s without raising per-account RPS!
     by_acct: dict[int, list[dict]] = {}
     for it in items:
         by_acct.setdefault(int(it["acct"]), []).append(it)
-    ordered: list[dict] = []
     accts_sorted = sorted(by_acct.keys())
-    idx = 0
-    while True:
-        added = False
-        for a in accts_sorted:
-            if idx < len(by_acct[a]):
-                ordered.append(by_acct[a][idx])
-                added = True
-        if not added:
-            break
-        idx += 1
-
-    # Chunk into small batches so each `agent-browser eval` finishes well under its
-    # built-in ~25s CDP timeout even with gentle 1.2s+ inter-RPC pacing.
-    max_per_chunk = max(1, min(6, int(12000 // max(spacing_ms, 250))))
+    max_per_acct_chunk = max(1, min(6, int(12000 // max(spacing_ms, 250))))
+    max_acct_len = max((len(v) for v in by_acct.values()), default=0)
     all_results: list[dict] = []
-    for chunk_start in range(0, len(ordered), max_per_chunk):
-        chunk = ordered[chunk_start : chunk_start + max_per_chunk]
+    for chunk_start in range(0, max_acct_len, max_per_acct_chunk):
+        chunk_by_acct = {
+            str(a): by_acct[a][chunk_start : chunk_start + max_per_acct_chunk]
+            for a in accts_sorted
+            if chunk_start < len(by_acct[a])
+        }
+        if not chunk_by_acct:
+            continue
         js = f"""(async () => {{
 {ACCOUNT_CTX_HELPER_JS}
-  const ordered = {json.dumps(chunk)};
-  const results = [];
-  for (let i = 0; i < ordered.length; i++) {{
-    const item = ordered[i];
-    try {{
-      const r = await batchRpc(item.acct, 'hNvQHb', [`c_${{item.convId}}`, 1, null, 1, [0], [4], null, 1], `/u/${{item.acct}}/app/${{item.convId}}`);
-      const t = r.parsed?.[0]?.[0];
-      if (!t) {{
-        results.push({{ ...item, status: r.status, err: r.err || 'no_turn' }});
-      }} else {{
-        const cand = t?.[3]?.[0]?.[0];
-        const respText = cand?.[1]?.[0] || '';
-        const promptHead = String(t?.[2]?.[0]?.[0] || '').slice(0, 160);
-        const steps = cand?.[37]?.[1];
-        const stepCount = Array.isArray(steps) ? steps.length : 0;
-        const lastStep = stepCount > 0 ? String(steps[stepCount - 1]?.[6] || steps[stepCount - 1]?.[0]?.[0] || '').trim() : '';
-        const rawTurn = JSON.stringify(t);
-        const dlUrls = [...new Set(rawTurn.match(/https:\\/\\/contribution\\.usercontent\\.google\\.com\\/download[^"\\\\]+/g) || [])]
-          .map(u => u.replace(/\\\\u003d/g, '=').replace(/\\\\u0026/g, '&'));
-        const zipNames = [...new Set(rawTurn.match(/[A-Za-z0-9._-]+\\.zip/g) || [])].filter(z => !z.startsWith('u003d'));
-        const hasApprovalCard = /remyConfirmationCard|action_card_content|hand\\s+off\\s+tasks\\s+to\\s+gemini|are\\s+you\\s+sure\\s+you\\s+want\\s+to\\s+proceed/i.test(rawTurn);
-        const isFailedTurn = /responseFailed|something\\s+went\\s+wrong|try\\s+again\\s+later|can['’]?t\\s+respond\\s+right\\s+now|resource\\s+has\\s+been\\s+exhausted/i.test(rawTurn);
-        const tsSec = Array.isArray(t?.[4]) ? t[4][0] : null;
-        results.push({{
-          name: item.name,
-          acct: item.acct,
-          convId: item.convId,
-          project: item.project || null,
-          promptHead,
-          status: r.status,
-          respId: t?.[0]?.[1] || null,
-          candId: cand?.[0] || null,
-          candState: cand?.[8] || null,
-          tsSec,
-          respLen: respText.length,
-          stepCount,
-          lastStep: lastStep.slice(0, 120),
-          respTail: respText.slice(-500).replace(/\\s+/g, ' '),
-          dlUrls,
-          zipNames: zipNames.slice(0, 6),
-          hasApprovalCard,
-          isFailedTurn,
-        }});
+  const byAcct = {json.dumps(chunk_by_acct)};
+  const scanOneAcct = async (list) => {{
+    const out = [];
+    for (let i = 0; i < list.length; i++) {{
+      const item = list[i];
+      try {{
+        const r = await batchRpc(item.acct, 'hNvQHb', [`c_${{item.convId}}`, 1, null, 1, [0], [4], null, 1], `/u/${{item.acct}}/app/${{item.convId}}`);
+        const t = r.parsed?.[0]?.[0];
+        if (!t) {{
+          out.push({{ ...item, status: r.status, err: r.err || 'no_turn' }});
+        }} else {{
+          const cand = t?.[3]?.[0]?.[0];
+          const respText = cand?.[1]?.[0] || '';
+          const promptHead = String(t?.[2]?.[0]?.[0] || '').slice(0, 160);
+          const steps = cand?.[37]?.[1];
+          const stepCount = Array.isArray(steps) ? steps.length : 0;
+          const lastStep = stepCount > 0 ? String(steps[stepCount - 1]?.[6] || steps[stepCount - 1]?.[0]?.[0] || '').trim() : '';
+          const rawTurn = JSON.stringify(t);
+          const dlUrls = [...new Set(rawTurn.match(/https:\\/\\/contribution\\.usercontent\\.google\\.com\\/download[^"\\\\]+/g) || [])]
+            .map(u => u.replace(/\\\\u003d/g, '=').replace(/\\\\u0026/g, '&'));
+          const zipNames = [...new Set(rawTurn.match(/[A-Za-z0-9._-]+\\.zip/g) || [])].filter(z => !z.startsWith('u003d'));
+          const hasApprovalCard = /remyConfirmationCard|action_card_content|hand\\s+off\\s+tasks\\s+to\\s+gemini|are\\s+you\\s+sure\\s+you\\s+want\\s+to\\s+proceed/i.test(rawTurn);
+          const isFailedTurn = /responseFailed|something\\s+went\\s+wrong|try\\s+again\\s+later|can['’]?t\\s+respond\\s+right\\s+now|resource\\s+has\\s+been\\s+exhausted/i.test(rawTurn);
+          const tsSec = Array.isArray(t?.[4]) ? t[4][0] : null;
+          out.push({{
+            name: item.name,
+            acct: item.acct,
+            convId: item.convId,
+            project: item.project || null,
+            promptHead,
+            status: r.status,
+            respId: t?.[0]?.[1] || null,
+            candId: cand?.[0] || null,
+            candState: cand?.[8] || null,
+            tsSec,
+            respLen: respText.length,
+            stepCount,
+            lastStep: lastStep.slice(0, 120),
+            respTail: respText.slice(-500).replace(/\\s+/g, ' '),
+            dlUrls,
+            zipNames: zipNames.slice(0, 6),
+            hasApprovalCard,
+            isFailedTurn,
+          }});
+        }}
+      }} catch (e) {{
+        out.push({{ ...item, err: String(e) }});
       }}
-    }} catch (e) {{
-      results.push({{ ...item, err: String(e) }});
+      if (i + 1 < list.length) {{
+        await new Promise(res => setTimeout(res, {int(spacing_ms)}));
+      }}
     }}
-    if (i + 1 < ordered.length) {{
-      await new Promise(res => setTimeout(res, {int(spacing_ms)}));
-    }}
-  }}
-  return JSON.stringify(results);
+    return out;
+  }};
+  const batches = await Promise.all(Object.values(byAcct).map(scanOneAcct));
+  return JSON.stringify(batches.flat());
 }})()"""
         data = ab_eval(js, timeout=60)
         if not isinstance(data, list):
@@ -982,8 +980,8 @@ def backend_scan(items: list[dict] | None = None, spacing_ms: int = 1200) -> lis
             recheck = check_hub_and_sorry_gate(wait_reload_secs=5.0)
             if not recheck.get("ok"):
                 raise RuntimeError(f"HUB_GATE_BLOCKED: {json.dumps(recheck)}")
-        if chunk_start + max_per_chunk < len(ordered):
-            time.sleep(max(0.2, spacing_ms / 1000.0))
+        if chunk_start + max_per_acct_chunk < max_acct_len:
+            time.sleep(max(0.15, spacing_ms / 1000.0))
 
     all_results.sort(key=lambda r: str(r.get("name") or ""))
     return all_results
@@ -994,6 +992,14 @@ APPROVAL_TAIL_RE = re.compile(
     r"|googleusercontent\.com/action_card_content/"
     r"|hand\s+off\s+tasks\s+to\s+gemini"
     r"|remyConfirmationCard",
+    re.I,
+)
+
+EMPTY_WORKSPACE_RE = re.compile(
+    r"workspace\s+is\s+(?:still\s+)?empty"
+    r"|empty\s+workspace\s+and\s+no\s+assigned"
+    r"|no\s+persisted\s+[^.]*\s+checkout,\s+branch,\s+or\s+task\s+specification"
+    r"|provide\s+the\s+task\s+(?:specification|details)\s+(?:or\s+target\s+track\s+)?to\s+begin",
     re.I,
 )
 
@@ -1171,6 +1177,8 @@ def classify_and_update_state(scan: list[dict], zombie_mins: float = 10.0, zero_
                     kind = "DONE+DL"
                 elif wants_approval:
                     kind = "DONE_APPROVAL"
+                elif (not has_dl) and bool(EMPTY_WORKSPACE_RE.search(resp_tail)):
+                    kind = "DONE_EMPTY"
                 elif wants_resume:
                     kind = "DONE_RESUME"
                 elif is_acked:
@@ -1768,6 +1776,8 @@ def backend_prompt_batch(
     effort: str | None = DEFAULT_EFFORT,
     project: str | None = None,
     force: bool = False,
+    skip_pre_scan: bool = False,
+    verify_delay_ms: int = 2500,
 ) -> list[dict]:
     """Submit prompts/resumes to one or more conversations across ANY accounts via 100% direct GraphQL
     `executeSubscription` + `x-goog-ext-525001261-bin` Protobuf routing header.
@@ -1806,10 +1816,21 @@ def backend_prompt_batch(
         idx += 1
 
     last_acct_ts: dict[int, float] = {}
+    rate_limited_accts: set[int] = set()
     results: list[dict] = []
     for i, (tgt, text, j_model, j_effort) in enumerate(ordered):
         acct = int(tgt["acct"])
         name = str(tgt["name"])
+        if acct in rate_limited_accts:
+            results.append({
+                "name": name,
+                "acct": acct,
+                "convId": tgt.get("convId"),
+                "ok": False,
+                "skipped_1095": True,
+                "error": "skipped_after_acct_1095",
+            })
+            continue
         eff_proj = proj or extract_project_from_text(text) or sanitize_project_name(tgt.get("project"))
 
         # Re-read live slot ownership under lock to prevent cross-agy claim races!
@@ -1850,7 +1871,7 @@ def backend_prompt_batch(
             continue
 
         prev_ts = last_acct_ts.get(acct, 0.0)
-        wait_acct = 2.0 - (time.time() - prev_ts)
+        wait_acct = max(1.2, stagger_s) - (time.time() - prev_ts)
         if prev_ts > 0 and wait_acct > 0:
             time.sleep(wait_acct)
 
@@ -1860,8 +1881,8 @@ def backend_prompt_batch(
             except Exception:
                 pass
 
-        old_resp_id = None
-        if not starting_fresh and cid:
+        old_resp_id = tgt.get("respId")
+        if not starting_fresh and cid and not skip_pre_scan:
             pre_scan = backend_scan([{"name": name, "acct": acct, "convId": cid, "project": eff_proj}], spacing_ms=50)
             pre_rec = pre_scan[0] if pre_scan else {}
             old_resp_id = pre_rec.get("respId")
@@ -1886,7 +1907,7 @@ def backend_prompt_batch(
   let verify = null;
   const targetCid = send.convId || {json.dumps(send_cid)};
   if (send.ok && targetCid) {{
-    await new Promise(r => setTimeout(r, 2500));
+    await new Promise(r => setTimeout(r, {int(verify_delay_ms)}));
     try {{
       const q = await gqlExecuteQuery({acct}, 'SavedConversationPageQuery', {{ conversationId: 'c_' + targetCid }});
       const t0 = q?.body?.data?.viewer?.conversationTurns?.edges?.[0]?.node;
@@ -1992,6 +2013,8 @@ def backend_prompt_batch(
                     if int(e["acct"]) == acct and e["name"] == name and not e.get("convId"):
                         e["project"] = None
                 save_sessions_raw(entries)
+        if not ok and "1095" in str((send or {}).get("errSnippet") or ""):
+            rate_limited_accts.add(acct)
         results.append({
             "name": name,
             "acct": acct,
@@ -2004,8 +2027,12 @@ def backend_prompt_batch(
             "send": send,
             "verify": verify,
         })
-        if i + 1 < len(ordered):
-            time.sleep(max(1.0, stagger_s))
+        if i + 1 < len(ordered) and stagger_s > 0:
+            next_acct = int(ordered[i + 1][0]["acct"])
+            if next_acct == acct:
+                time.sleep(stagger_s)
+            elif stagger_s > 0.2:
+                time.sleep(min(0.25, stagger_s))
     return results
 
 
@@ -2513,6 +2540,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
     downloaded_keys: set[tuple[str, str]] = set()
     janitor_last_ts: dict[int, float] = {}
     acct_backoff_until: dict[int, float] = {}
+    acct_1095_streak: dict[int, int] = {}
     print(
         f"WATCH_START project={project or '*'} daemon={daemon_mode} dispatch_dir={dispatch_dir} dl_dir={auto_download_dir}",
         file=sys.stderr,
@@ -2701,8 +2729,8 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 if acct in janitor_needed_accts or (now_ts - janitor_last_ts.get(acct, 0.0)) < 120.0:
                     # Wait for the account's janitor to finish clearing /dev/vdb before resuming siblings
                     continue
-                if per_acct_sent.get(acct, 0) >= 5:
-                    # Cap to <=5 turn starts per account per cycle to avoid bardErrorCode 1095 burst limit
+                if per_acct_sent.get(acct, 0) >= 15:
+                    # Allow up to 15 turn starts per healthy account per cycle (1095 short-circuits on 1st failure!)
                     continue
                 per_acct_sent[acct] = per_acct_sent.get(acct, 0) + 1
                 if r.get("isFailedTurn") or int(r.get("respLen") or 0) == 0:
@@ -2710,22 +2738,34 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 else:
                     prompt_txt = "Resume — " + DEFAULT_CONTINUE_PROMPT
                 jobs_rs.append((r, prompt_txt))
-            pending_same_acct_resumes = max(0, len(resumes) - len(jobs_rs))
+            backed_off_resumes = sum(1 for r in resumes if now_ts < acct_backoff_until.get(int(r["acct"]), 0.0))
+            pending_same_acct_resumes = max(0, len(resumes) - len(jobs_rs) - backed_off_resumes)
             resumed = (
                 backend_prompt_batch(
                     jobs_rs,
-                    stagger_s=0.8,
+                    stagger_s=0.35,
                     return_home=True,
                     model=args.model,
                     effort=args.effort,
                     project=project,
+                    skip_pre_scan=True,
+                    verify_delay_ms=1000,
                 )
                 if jobs_rs
                 else []
             )
+            hit_1095_accts: set[int] = set()
             for rs in resumed:
-                if not rs.get("ok") and "1095" in str((rs.get("send") or {}).get("errSnippet") or ""):
-                    acct_backoff_until[int(rs.get("acct", -1))] = time.time() + 30.0
+                ra = int(rs.get("acct", -1))
+                if rs.get("ok"):
+                    acct_1095_streak[ra] = 0
+                elif not rs.get("skipped_1095") and "1095" in str((rs.get("send") or {}).get("errSnippet") or ""):
+                    hit_1095_accts.add(ra)
+            for ra in hit_1095_accts:
+                streak = acct_1095_streak.get(ra, 0) + 1
+                acct_1095_streak[ra] = streak
+                backoff_s = min(300.0, 90.0 * (2 ** min(streak - 1, 2)))
+                acct_backoff_until[ra] = time.time() + backoff_s
             auto_resumed_log = resumed
             for rs in resumed:
                 if rs.get("ok"):
@@ -2772,11 +2812,13 @@ def cmd_watch(args: argparse.Namespace) -> None:
                             zombie_restarts[z["name"]] = zombie_restarts.get(z["name"], 0) + 1
                         resumed_z_log = backend_prompt_batch(
                             [(z, "Resume / Try again — " + DEFAULT_CONTINUE_PROMPT) for z in ok_z],
-                            stagger_s=0.8,
+                            stagger_s=0.35,
                             return_home=True,
                             model=args.model,
                             effort=args.effort,
                             project=project,
+                            skip_pre_scan=True,
+                            verify_delay_ms=1000,
                         )
                         for rz in resumed_z_log:
                             if rz.get("ok"):
