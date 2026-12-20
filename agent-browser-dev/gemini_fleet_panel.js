@@ -1616,6 +1616,7 @@
     .zf-main {
       flex: 1;
       overflow-y: auto;
+      overflow-anchor: none;
       padding: 10px 14px 18px;
       display: flex;
       flex-direction: column;
@@ -2052,6 +2053,40 @@
     return c;
   }
 
+  let _scrollDepth = 0;
+  let _savedScroll = null;
+  function preserveScroll(fn) {
+    if (_scrollDepth === 0) {
+      const mb = modalLayerEl.querySelector('.zf-modal-body');
+      _savedScroll = {
+        mainTop: mainEl.scrollTop,
+        mainLeft: mainEl.scrollLeft,
+        logTop: logPanelEl.scrollTop,
+        modalTop: mb ? mb.scrollTop : 0,
+        winX: window.scrollX || 0,
+        winY: window.scrollY || 0,
+      };
+    }
+    _scrollDepth++;
+    try {
+      return fn();
+    } finally {
+      _scrollDepth--;
+      if (_scrollDepth === 0 && _savedScroll) {
+        const s = _savedScroll;
+        _savedScroll = null;
+        if (mainEl.scrollTop !== s.mainTop) mainEl.scrollTop = s.mainTop;
+        if (mainEl.scrollLeft !== s.mainLeft) mainEl.scrollLeft = s.mainLeft;
+        if (logPanelEl.scrollTop !== s.logTop) logPanelEl.scrollTop = s.logTop;
+        const mbAfter = modalLayerEl.querySelector('.zf-modal-body');
+        if (mbAfter && mbAfter.scrollTop !== s.modalTop) mbAfter.scrollTop = s.modalTop;
+        if ((window.scrollX || 0) !== s.winX || (window.scrollY || 0) !== s.winY) {
+          try { window.scrollTo(s.winX, s.winY); } catch (_) {}
+        }
+      }
+    }
+  }
+
   function renderTopBar() {
     clearNode(topbarEl);
     const counts = countKinds();
@@ -2152,6 +2187,7 @@
   }
 
   function renderAccounts() {
+    return preserveScroll(() => {
     clearNode(acctGridEl);
     const accts = Object.values(state.accounts).sort((a, b) => a.acct - b.acct);
     const ageEl = document.getElementById('zf-quota-age');
@@ -2233,6 +2269,7 @@
       );
       acctGridEl.appendChild(card);
     }
+    });
   }
 
   let controlsMounted = false;
@@ -2440,6 +2477,7 @@
   }
 
   function renderSessions() {
+    return preserveScroll(() => {
     clearNode(sessGridEl);
     const extraLlmAll = Array.isArray(state.resources?.llmWorkers) ? state.resources.llmWorkers : [];
     const pollAgeEl = document.getElementById('zf-poll-age');
@@ -2588,9 +2626,11 @@
       sessGridEl.appendChild(renderResourceWorkerCard(w, false));
     }
     renderComputeWorkers();
+    });
   }
 
   function renderLogs() {
+    return preserveScroll(() => {
     clearNode(logPanelEl);
     for (const row of state.logs.slice(0, 60)) {
       logPanelEl.appendChild(
@@ -2602,9 +2642,11 @@
         )
       );
     }
+    });
   }
 
   function renderModals() {
+    return preserveScroll(() => {
     clearNode(modalLayerEl);
 
     if (state.captchaGate.active) {
@@ -2734,6 +2776,7 @@
       );
       modalLayerEl.appendChild(overlay);
     }
+    });
   }
 
   function shortProf(name) {
@@ -2748,6 +2791,7 @@
   }
 
   function renderResources() {
+    return preserveScroll(() => {
     clearNode(resGridEl);
     clearNode(resMetaEl);
     const res = state.resources;
@@ -2905,16 +2949,19 @@
         colabChips
       )
     );
+    });
   }
 
   function renderAll() {
-    renderTopBar();
-    renderAccounts();
-    renderResources();
-    renderControlsBar();
-    renderSessions();
-    renderLogs();
-    renderModals();
+    preserveScroll(() => {
+      renderTopBar();
+      renderAccounts();
+      renderResources();
+      renderControlsBar();
+      renderSessions();
+      renderLogs();
+      renderModals();
+    });
   }
 
   // =========================================================================
@@ -2924,8 +2971,10 @@
     state.timers.push(
       window.setInterval(() => {
         if (!state.destroyed) {
-          renderAccounts();
-          renderSessions();
+          preserveScroll(() => {
+            renderAccounts();
+            renderSessions();
+          });
         }
       }, 15000)
     );
@@ -3236,10 +3285,12 @@
       if (resObj && typeof resObj === 'object') {
         state.resources = resObj;
         persistState();
-        renderTopBar();
-        renderResources();
-        renderSessions();
-        if (state.showGapsModal || state.inspectResourceWorker) renderModals();
+        preserveScroll(() => {
+          renderTopBar();
+          renderResources();
+          renderSessions();
+          if (state.showGapsModal || state.inspectResourceWorker) renderModals();
+        });
         return {
           ok: true,
           ts: resObj.ts || null,
