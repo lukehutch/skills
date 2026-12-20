@@ -1701,7 +1701,13 @@ def cmd_colab(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
-        cell = "%%bash\nset -euo pipefail\n" + script_body.rstrip() + "\n"
+        import base64 as _b64
+        _b64_script = _b64.b64encode(("set -euo pipefail\n" + script_body.rstrip() + "\n").encode("utf-8")).decode("ascii")
+        cell = (
+            "%%bash\nset -euo pipefail\n"
+            f"python3 -c 'import base64,pathlib; pathlib.Path(\"/tmp/_colab_exec_job.sh\").write_bytes(base64.b64decode(\"{_b64_script}\"))'\n"
+            "bash /tmp/_colab_exec_job.sh </dev/null\n"
+        )
         cmd = colab_base_cmd(pdir) + ["exec", "-s", args.session, "--timeout", str(args.timeout)]
         wid = f"colab:{args.profile}:{args.session}"
         hdrs = re.findall(r'echo\s+"===\s*([^"]+?)\s*==="', script_body)
