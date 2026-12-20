@@ -1148,9 +1148,11 @@ def classify_and_update_state(scan: list[dict], zombie_mins: float = 10.0, zero_
             step_count = int(r.get("stepCount") or 0)
             last_step = str(r.get("lastStep") or "")
             cand_state = r.get("candState")
+            prev_step_count = prev.get("stepCount")
             changed = (
                 prev.get("respId") != resp_id
-                or int(prev.get("stepCount") or -1) != step_count
+                or prev_step_count is None
+                or int(prev_step_count) != step_count
                 or str(prev.get("lastStep") or "") != last_step
                 or prev.get("candState") != cand_state
             )
@@ -1159,6 +1161,8 @@ def classify_and_update_state(scan: list[dict], zombie_mins: float = 10.0, zero_
             if prev.get("respId") != resp_id:
                 first_seen_ts = now
             silent_secs = now - last_change_ts
+            if step_count == 0 and not last_step and prev.get("respId") == resp_id:
+                silent_secs = max(silent_secs, now - first_seen_ts)
             age_secs = (now - int(r["tsSec"])) if r.get("tsSec") else (now - first_seen_ts)
             is_acked = bool(resp_id and ack_info.get("respId") == resp_id)
             has_dl = bool(r.get("dlUrls"))
