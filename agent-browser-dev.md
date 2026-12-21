@@ -130,53 +130,92 @@ python3 "$FLEET_DIR/fleet_resources.py" run-pi gemini0 --mode oauth --prompt-fil
 python3 "$FLEET_DIR/fleet_resources.py" run-pi api0 --mode api-key --prompt-file /tmp/task.txt --cwd /path/to/repo --model gemini-4-neon:xhigh
 ```
 
-### (4) Multi-Account Google Colab Offload (`--high-mem` Farm, Non-PMU Compute Only — Full `/colab-offload` Protocol)
+### (4) Multi-Account Google Colab Offload (`--high-mem` Farm, Non-PMU Compute Only — Full Zero-Standby `/colab-offload` Protocol)
 
 Each Ultra account gets its own completely separate Colab login directory `~/.colab/profiles/<name>/` containing:
 - `gcloud/` (`CLOUDSDK_CONFIG=~/.colab/profiles/<name>/gcloud`)
 - `adc.json` -> `gcloud/application_default_credentials.json` (`GOOGLE_APPLICATION_CREDENTIALS`)
 - `sessions.json` (`colab --auth=adc --config ~/.colab/profiles/<name>/sessions.json`)
 
-**CRITICAL — MANDATORY IDLE-VM REAPING (Never Leave Warm Unused Colab VMs Burning Credits!):**
-- Colab bills per **live VM** whether busy or idle, and Colab itself does **not** stop an idle VM for ~45 minutes.
-- **ALWAYS kill & reap any Colab VM that is not actively executing a job:**
-  1. `fleet_resources.py colab exec` **auto-stops the VM immediately when the command finishes** by default (matching `colab run`). Pass `--keep` ONLY when you are chaining another job onto that exact VM within `< 60s`, and still call `fleet_resources.py colab reap --push-panel` the instant the batch finishes!
-  2. `gemini_backend.py watch --daemon` automatically invokes `fleet_resources.py colab reap --idle-secs 120 --push-panel` every 90s (tunable via `--reap-idle-colab-secs`) so any forgotten idle VM across all Ultra accounts is killed automatically without LLM intervention. You can also run `fleet_resources.py colab reaper --idle-secs 60 --push-panel` standalone.
-  3. On `Allocation refused (precondition failed)`: immediately reap idle VMs (`fleet_resources.py colab reap --idle-secs 60`), then retry or spill to the next Ultra account.
+**CRITICAL — STRICT ZERO-STANDBY BILLING RULE & AUTOMATIC 15s REAPER TIMER:**
+- **NEVER keep Colab VMs on standby when not actively running a job!** Colab bills per **live VM** continuously whether busy or idle (even an 8-core `hm` VM burns `0.26 CU/hr` idle, an L4 `1.94 CU/hr`, an A100 `6.73 CU/hr`), and Colab itself does **not** delete an idle VM for ~45 minutes. Zero shapes are kept on standby (`POOL_KEEP=""` — even `hm` and `std` MUST be torn down immediately once idle!).
+- **`colab usage` balance lags by many minutes:** Never estimate single-job cost from `colab usage` before/after deltas; compute `rate_table × VM_lifetime` instead.
+- **Three layers of automatic teardown (zero manual intervention needed):**
+  1. **Immediate post-`exec` teardown (default):** `fleet_resources.py colab exec` **automatically runs `colab stop -s <session>` the instant the command finishes or times out** (matching `colab run`). Pass `--keep` ONLY when chaining another command onto that exact VM within `< 60s`, and ALWAYS call `fleet_resources.py colab reap --push-panel` immediately when the batch finishes.
+  2. **Dedicated 15s background auto-reaper timer (modeled on `colab-offload.md`'s `reaper.sh`, upgraded to zero-standby across ALL accounts + default `~/.config/colab-cli`):**
+     - `fleet_resources.py colab reaper-start --idle-secs 60 --interval 15` spawns ONE singleton PID-guarded background timer daemon (`~/.cache/gemini-web-fleet/colab_reaper.pid`, log `colab_reaper.log`) that polls every **`15s`** across **every** `~/.colab/profiles/*` AND default `~/.config/colab-cli/sessions.json`.
+     - `colab provision` and `colab exec --keep` **automatically arm `reaper-start`** before any VM can sit idle, so it is impossible to leave an unguarded Colab VM billing.
+     - Tracks true per-VM activity in `~/.cache/gemini-web-fleet/colab_activity.json`, cross-checks live local `colab exec` PIDs (`load_active_workers()` + OS `ps` scan) — NEVER trusting stale `sessions.json` `running: true` from a dropped connection — and stops EVERY non-busy VM of **any** shape (`hm`, `std`, `T4`, `L4`, `A100`, `V5E1`, `V6E1`) idle `>= 60s`, refreshing the Fleet Control Panel automatically.
+     - Always verify `colab --auth=adc sessions` across profiles (or `fleet_resources.py colab reap --push-panel`) when a work session ends so `0` VMs remain running (`0.00 CU/hr`, shown as `(off)` in the Fleet Control Panel).
+  3. **Watch-daemon backstop:** `gemini_backend.py watch --daemon` also runs `fleet_resources.py colab reap --idle-secs 60 --push-panel` every **`30s`** (configurable via `--reap-idle-colab-secs 60`).
+- **On `Allocation refused (precondition failed)`:** Limits are unpublished and vary dynamically (e.g., 8 mixed VMs can hit a total-VM cap below the 5-hm per-shape measurement). Immediately run `fleet_resources.py colab reap --idle-secs 60`, retry every 15s, or spill to the next Ultra account.
 
-**Measured VM Shapes, Costs & Per-Account Limits (from `/colab-offload`):**
-| Shape (`colab new` flags) | Cores | RAM | Disk | Cost (CU/hr) | Account Limit (typical) | Use Case |
-| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| Standard CPU *(none)* | 2 | 12 GB | 226 GB | `0.08` | ~5 | Tiny already-built checks only (~4.6× slower cold Rust build -> costs MORE CU than `hm`!) |
-| **High-Mem CPU (`--high-mem`)** | **8** | **50 GB** | **226 GB** | **`0.26`** | **~5 / Ultra acct** | **Default workhorse** (`0.033 CU/core-hr`; best value for builds, test suites, fuzzing, `llvm-cov`) |
-| T4 (`--gpu T4`) / T4-hm | 2 / 8 | 12 / 50 GB | 226 GB | `1.15` / `1.57` | ~3 | CUDA GPU work |
-| L4 (`--gpu L4`) | 12 | 52 GB | 226 GB | `1.94` | ~3 | Fast GPU benchmarks / 12-core overflow |
-| A100 (`--gpu A100`) | 12 | 83 GB | 226 GB | `6.73` | — | Heavy GPU compute only (reap within 60s of idle!) |
+**Measured VM Shapes, Costs & Per-Account Limits (from `colab-offload.md`):**
+| Shape (`colab new` flags) | Cores | RAM | Disk | Cost (CU/hr) | CU / core-hr | Typical Limit / Ultra Acct | Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| Standard CPU *(none)* | 2 | 12 GB | 226 GB | `0.08` | `0.040` | ~5 | **Avoid for cold builds:** ~4.6× slower cold Rust build (`62–65 min` vs `14 min` on `hm`) → costs **~40% MORE CUs** than `hm`! |
+| **High-Mem CPU (`--high-mem`)** | **8** | **50 GB** | **226 GB** | **`0.26`** | **`0.033`** | **~5** | **Default workhorse** (AMD EPYC 7B12; best value per core & GB; boots in 3–5s; use for builds, tests, fuzzing, `llvm-cov`) |
+| T4 (`--gpu T4`) / T4-hm | 2 / 8 | 12 / 50 GB | 226 GB | `1.15` / `1.57` | `0.58` / `0.20` | ~3 / ~3 | CUDA GPU work only |
+| L4 (`--gpu L4`) | 12 | 52 GB | 226 GB | `1.94` | `0.16` | ~3 | Best GPU-host CPU count/CU; overflow CPU when `hm` limit is full |
+| TPU v5e-1 (`--tpu V5E1`) | 24 | 47 GB | 226 GB | `3.09` | `0.13` | ~2 | High-core host CPU overflow (exact flag `V5E1`, NOT `v5e1`) |
+| TPU v6e-1 (`--tpu V6E1`) | 44 | 172 GB | 226 GB | `5.09` | `0.12` | — | AMD EPYC 9B14; ~6 min to provision — keep out of quick pools |
+| A100 / A100-hm (`--gpu A100`) | 12 | 83 / 167 GB | 226 GB | `6.73` / `8.88` | `0.56` / `0.74` | — | Heavy GPU only. **TRAP:** misspelled `--gpu` silently allocates an A100 — verify shape with `colab sessions` after `new`! |
+| G4, H100 | — | — | — | — | — | — | Returns `Service Unavailable` |
 
-**Reliable Long-Job & Workspace Rules on Colab VMs (copied from `/colab-offload`):**
-- **NEVER run `ZED_BENCH_REQUIRE_PMU=1` hardware-PMU benchmarks on Colab** (cloud containers lack hardware perf counters; `fleet_resources.py colab exec` refuses them fail-closed). Always run hardware-PMU scaling on local unloaded Core 0.
-- **Connection drops & detached runs:** `colab exec --timeout S` counts seconds *without output* (default 30s) and connections can drop mid-run. For jobs `> 60s`, pack source as one tarball (`git ls-files -z | tar --null -T - -czf src.tgz`), upload once, launch detached in its own session (`setsid nohup bash /content/job/run.sh $TOKEN > /content/job/run.log 2>&1 & echo $! > /content/job/pgid`), confirm launch, poll a split-string token (`echo "JOB""DONE"` / `kill -0 $(cat pgid)`), pack results into one tarball, download, kill session (`pkill -s $(cat pgid)` + `rm -rf /content/job`), and **reap the VM** when done.
-- **Incremental cache hygiene when chaining jobs on a kept VM:** Never unpack tarballs directly over a cached Cargo tree (`tar` restores old mtimes, causing stale incremental builds). Sync into a fixed build dir via `rsync -rlpc --delete` (checksum, no `-t`). Install missing `lld`/`gawk`/`time` if needed (`apt-get install -y -qq lld gawk time`). Note Ubuntu LLD writes `Linker: Ubuntu LLD ...`, and overlayfs `/tmp` returns `EOPNOTSUPP` for `O_TMPFILE`.
-- **OOM thread-halving backoff:** Run heavy test binaries at `--test-threads=8`, halving (`4 -> 2 -> 1`) automatically on `SIGKILL` / `signal: 9` / `memory allocation of .* failed`.
-- **Ignore harmless `gcloud` quota-project warning:** When running `fleet_resources.py login colab <profile>`, ignore `WARNING: Cannot find a quota project to add to ADC` and do **NOT** run `gcloud auth application-default set-quota-project` — Colab uses the consumer `colaboratory` OAuth scope directly.
+- **Budget planning:** Monthly Ultra CU balances (~2,500–5,000 CU/mo per account) expire on the monthly cycle date (`target_rate = units_left / hours_left`). Never rent GPU/TPU shapes for CPU work unless `hm` limits are saturated and monthly CUs would otherwise expire unspent.
+- **Ignore harmless `gcloud` quota-project warning:** During `fleet_resources.py login colab <profile>`, ignore `WARNING: Cannot find a quota project to add to ADC` and do **NOT** run `gcloud auth application-default set-quota-project` — Colab uses the consumer `colaboratory` OAuth scope directly. A `401`/`403` means a missing scope; rerun `login colab <profile>` with all four scopes (`openid`, `cloud-platform`, `userinfo.email`, `colaboratory`).
+
+**Reliable Detached Long-Job Protocol (from `colab-offload.md §§4, 6, 9`):**
+- **NEVER run `ZED_BENCH_REQUIRE_PMU=1` hardware-PMU benchmarks on Colab** (cloud containers have no hardware PMU driver; `fleet_resources.py colab exec` refuses them fail-closed). Always run hardware-PMU scaling on local unloaded Core 0, and never compare instruction counts taken on a VM (software/DynamoRIO) with local hardware PMU counts.
+- **Why detached jobs matter (`> 60s`):** `colab exec --timeout S` counts seconds *without output* (default `30s`), IPython `%%bash` buffers until exit, and connections can drop mid-call (`RuntimeError: Connection was lost`). Always wrap every `colab` call in local `timeout -k 5 <S+10>` AND either stream line-by-line via Python `subprocess.Popen` (`fleet_resources.py colab exec` does this automatically) OR run long jobs detached:
+  1. **Pack source cleanly:** `git ls-files -z -co --exclude-standard | tar --null -T - -czf src.tgz` (fail closed if empty / non-git `git archive` snapshot!). Also save `tracked.lst` (`git ls-files -z`, skipping deleted paths) so inside the VM `git init && git add -f --pathspec-from-file=tracked.lst --pathspec-file-nul` tracks ONLY tracked files (never untracked scratch!). Upload with 3× retry (10s backoff) and empty local `.tgz` after upload (`: > src.tgz`) so `/tmp` quota (`EDQUOT`) never fills.
+  2. **Clear previous job & confirm:** Kill by **session** (`p=$(cat /content/job/pgid); [[ $p =~ ^[0-9]+$ ]] && [ "$p" -gt 1 ] && pkill -s "$p"` — NEVER `kill -- -$p` because `timeout` creates a child process group, and NEVER `pkill -s 0` or `p <= 1`!), delete `/content/job` with literal `rm -rf --one-file-system --preserve-root=all /content/job`, and confirm via split-string `echo "CLEA""RED"` (3× retry).
+  3. **Launch detached & confirm:** `setsid nohup bash /content/job/run.sh "$TOKEN" > /content/job/run.log 2>&1 & echo $! > /content/job/pgid` (guarded by `[ -s pgid ] ||`), confirmed in a separate call via split-string `echo "LAUNCH""ED"` (3× retry). Remember: `colab exec` takes code on stdin or `-f`, NEVER as a positional arg, and in `printf '%%%%bash\n...'` every literal `%` must be doubled!
+  4. **Poll with unique per-job token, CPU-aware stall detection, and vanished-VM detection:** Poll every 20s emitting split-string `"JOB""DONE"`, `"RUN""NING ${bytes} ${cpu_secs}"` (summing `ps -s "$p" -o times=` so long silent compiles count as active!), or `"JOB""DEAD"`. Immediately abort with exit 5 if output matches `Session '[^']*' (not found|appears to be lost)` (never poll a vanished VM forever!). Enforce both `JOB_LIMIT` and `JOB_STALL` (`1800s`).
+  5. **Pack `out.tgz` before touching `DONE-$TOKEN`**, download, unpack, empty `: > out.tgz`, kill session, and **immediately `colab stop -s <session>`** (zero standby!).
+- **Incremental build hygiene (when chaining back-to-back jobs on one VM before tearing down):**
+  - Never build inside a freshly unpacked tarball (`tar` restores old mtimes → Cargo reuses stale objects from another checkout!). Sync into `/content/src` via **`rsync -rlpc --delete`** (checksum comparison, **NO `-t`**).
+  - Use `CARGO_TARGET_DIR=/content/target`, `CARGO_BUILD_JOBS=$(nproc)`, and on `>= 8` cores `RUSTFLAGS="-Zunstable-options --jobs-frontend=8"` (~14% faster cold Rust builds).
+  - **Dylib collision recovery:** If multi-feature builds fail with `cannot satisfy dependencies so 'std' only shows up once`, ensure `/content/target/CACHEDIR.TAG` exists (`Signature: 8a477f597d28d172789f06886806bc55`), run `cargo clean --target-dir /content/target` once (or isolate `!` commands in `/content/target-pd` with `-C prefer-dynamic` + rpaths).
+  - **OOM thread-halving backoff:** Start heavy tests at `--test-threads=8`, halving (`4 -> 2 -> 1`) on `SIGKILL`/`signal: 9`/`memory allocation of .* failed`/`SIGABRT` (never retry `exit 124` timeout!). Cap individual test pieces at `timeout 60`.
+
+**Colab VM Container Environment & Hard-Won Gotchas (from `colab-offload.md §§3, 7, 9`):**
+- **Installed vs. Missing:** Ubuntu 24.04 root container (226 GB `/` & `/content`, open internet, `gcc`/`git`/`curl`/`apt-get`/`python3.13`), **NO** Rust (`curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal`, ~17s), **NO** `/usr/bin/time`, **NO** `ld.lld` (some TPU VMs lack `ld` too → install `gcc binutils lld time gawk`), **`awk` is `mawk`** (silently rejects GNU awk `match()` 3rd arg / `gensub` / `PROCINFO` → install `gawk`!).
+- **Ubuntu LLD `.comment` string:** Writes `Linker: Ubuntu LLD 18.1.3` (not `Linker: LLD ...`); linker checks must allow a vendor prefix word.
+- **Kernel/Container Limits:** Docker container with `SYS_PTRACE`+`SYS_ADMIN`, NO `NET_ADMIN`, NO user systemd bus (`systemd-run --user` fails), NO `ping`, `/sys/fs/cgroup` & `/proc/sys` read-only.
+  - **`O_TMPFILE` on overlayfs `/tmp` fails with `EOPNOTSUPP`** → fall back to `memfd_create`.
+  - **`vm.overcommit_memory = 1`:** Kernel grants impossible allocations and OOM-kills silently at ~52 GB → guard against `MemTotal + SwapTotal`.
+  - **`perf`:** Never call `command -v perf`; call `/usr/lib/linux-tools/*/perf` directly, and unset `ZED_METER_DRRUN`/`ZED_METER_ICOUNT` when profiling natively.
+  - **DynamoRIO software icount:** Requires `--exact` AND `--nocapture`; fail any benchmark run if `out/icount.log` exists or output lacks `instr=` (proving processor-time fallback!). `valgrind --tool=callgrind` conflicts with a 64 TiB meter reservation.
+  - **Unhealthy VMs (`ptrace: Operation not permitted`):** Verify `gdb --batch -ex run --args /bin/true` if running debugger tests (read-only `/proc/sys` prevents lowering `ptrace_scope`).
+  - **Rootless `podman`:** Fails as root; works under a non-root user with `mknod -m 666 /dev/net/tun c 10 200` and `cgroup_manager = "cgroupfs"`, `pidns = "host"`, `default_sysctls = []`.
+- **Safe Local Scripting & Privacy Rules:**
+  - **Scrub ALL `colab` CLI output/logs (`scrub_colab_output`):** Strip lines containing `@` (account emails) and replace URLs with `<url removed>` (failed upload URLs contain runtime-proxy tokens!). Never print, upload, or commit `~/.config/colab-cli/sessions.json` or `~/.colab/profiles/*/sessions.json`, and never put credentials/tokens/emails inside uploaded tarballs or job scripts.
+  - **Updating running scripts:** ALWAYS write `script.new` then atomic **`mv script.new script`** — NEVER `cp` in-place (corrupts running bash processes mid-read!).
+  - **Process waiting:** NEVER use `pgrep -f <name>` (matches itself → infinite wait!); use recorded PIDs, output marker files, or bracketed `pgrep -f '[j]ob.sh'`. When detaching from hooks blocking `/dev`, close stdin with `0<&-`.
 
 ```bash
 # Log into Colab once per Ultra account (isolated gcloud + ADC + sessions dir):
 python3 "$FLEET_DIR/fleet_resources.py" login colab gemini7
 
-# Check compute unit balances & active VMs across ALL Ultra Colab accounts:
+# Start / inspect / stop the mandatory 15s zero-standby Colab auto-reaper timer (reaps ALL idle VMs >= 60s across all profiles + default):
+python3 "$FLEET_DIR/fleet_resources.py" colab reaper-start --idle-secs 60 --interval 15
+python3 "$FLEET_DIR/fleet_resources.py" colab reaper-status
+python3 "$FLEET_DIR/fleet_resources.py" colab reaper-stop
+
+# Check compute unit balances, reaper status & active VMs across ALL Ultra Colab accounts:
 python3 "$FLEET_DIR/fleet_resources.py" colab status
 
-# Provision up to N high-mem VMs spread across all Ultra accounts (max 5 hm/account):
-python3 "$FLEET_DIR/fleet_resources.py" colab provision --count 8 --max-hm-per-acct 5
+# Provision up to N high-mem VMs spread across Ultra accounts (automatically arms the 15s auto-reaper timer!):
+python3 "$FLEET_DIR/fleet_resources.py" colab provision --count 4 --max-hm-per-acct 5
 
-# Run a non-PMU job (auto-stops the VM on exit unless --keep is passed; refuses ZED_BENCH_REQUIRE_PMU=1!):
+# Run a non-PMU job (auto-stops VM immediately on exit so 0 CU/hr is billed after completion; refuses ZED_BENCH_REQUIRE_PMU=1!):
 python3 "$FLEET_DIR/fleet_resources.py" colab exec --profile gemini0 --session hm_gemini0_1 --cmd "nproc; free -g"
 
-# Immediately stop & reap ALL idle Colab VMs across all accounts and refresh the dashboard:
+# Immediately stop & tear down ALL idle Colab VMs across all profiles + default and refresh the dashboard:
 python3 "$FLEET_DIR/fleet_resources.py" colab reap --push-panel
 
-# Or reap only VMs idle >= 60s (never touching actively running VMs):
+# Or reap VMs idle >= 60s (never interrupting a live local colab exec PID):
 python3 "$FLEET_DIR/fleet_resources.py" colab reap --idle-secs 60 --push-panel
 ```
 

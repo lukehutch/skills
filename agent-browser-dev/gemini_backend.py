@@ -2550,7 +2550,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
     auto_approve = not bool(getattr(args, "no_auto_approve", False))
     auto_resume = not bool(getattr(args, "no_auto_resume", False))
     auto_abort_zombies = not bool(getattr(args, "no_auto_abort_zombies", False))
-    reap_idle_colab_secs = int(getattr(args, "reap_idle_colab_secs", 120) or 0)
+    reap_idle_colab_secs = int(getattr(args, "reap_idle_colab_secs", 60) or 0)
     last_colab_reap_ts = 0.0
     deadline = float("inf") if daemon_mode else (time.time() + args.timeout)
     cycle = 0
@@ -2951,8 +2951,8 @@ def cmd_watch(args: argparse.Namespace) -> None:
             print(json.dumps({"event": "zombies", "project": project, "cycle": cycle, "zombies": stuck_repeat or zombies, "aborted": aborted_z_log, "resumed": resumed_z_log}, indent=2), flush=True)
             return
 
-        # 5. Automatic idle Colab VM reaper (never leave warm unused Colab VMs burning CU!)
-        if daemon_mode and reap_idle_colab_secs > 0 and (time.time() - last_colab_reap_ts) >= 90.0:
+        # 5. Automatic idle Colab VM reaper (ZERO standby VMs — tear down any unused Colab VM within <=60s!)
+        if daemon_mode and reap_idle_colab_secs > 0 and (time.time() - last_colab_reap_ts) >= 30.0:
             last_colab_reap_ts = time.time()
             fr_py = pathlib.Path(__file__).resolve().parent / "fleet_resources.py"
             if fr_py.is_file():
@@ -3109,7 +3109,7 @@ def main() -> None:
     sp_w.add_argument("--no-auto-resume", action="store_true")
     sp_w.add_argument("--auto-resume-wait", action="store_true", default=True, help="Also auto-resume empty-zip DONE_WAIT workers (default ON).")
     sp_w.add_argument("--no-auto-resume-wait", action="store_true")
-    sp_w.add_argument("--reap-idle-colab-secs", type=int, default=120, help="Auto-reap unused Colab VMs idle >= N seconds (0 disables; default 120s).")
+    sp_w.add_argument("--reap-idle-colab-secs", type=int, default=60, help="Auto-reap unused Colab VMs (ALL shapes, zero standby) idle >= N seconds (0 disables; default 60s).")
     sp_w.add_argument("--auto-download-dir", default="")
     sp_w.add_argument("--daemon", action="store_true", help="Run continuously without exiting on downloads.")
     sp_w.add_argument("--events-jsonl", default="", help="Append JSONL download/blocker events to this file in --daemon mode.")
