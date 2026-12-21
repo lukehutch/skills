@@ -1,9 +1,10 @@
 # skills
 
-Claude Code skills and guides: `agent-browser-dev` (with bundled direct-API fleet
-controller and single-tab visualizer under `agent-browser-dev/`), council, cross-review,
-deep-code-review, colab-offload, latex-build, review, rigorous-textual-review,
-textual-compression, and WRITING_GOOD_RUST.md.
+Agent skills and guides: council, cross-review, deep-code-review, latex-build, review,
+rigorous-textual-review, textual-compression, and WRITING_GOOD_RUST.md.
+
+> **Note:** `agent-browser-dev` and `colab-offload` have been merged, refactored, and moved
+> to their own standalone repository at [lukehutch/gemini-fleet](https://github.com/lukehutch/gemini-fleet).
 
 ## Gemini seats in cross-review: the `agy` wrapper
 
